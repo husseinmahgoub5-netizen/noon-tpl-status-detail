@@ -1,0 +1,531 @@
+// ==UserScript==
+// @name         noon TPL Status Detail - bulk AWB to reference_nr
+// @namespace    hussein.noon.tools
+// @version      1.0.0
+// @description  Paste many AWBs on the tpl_status_detail report and get the 3PL reference_nr of each one (plus carrier, status and last scan) in one table.
+// @author       husseinmahgoub5-netizen
+// @homepageURL  https://github.com/husseinmahgoub5-netizen/noon-tpl-status-detail
+// @updateURL    https://raw.githubusercontent.com/husseinmahgoub5-netizen/noon-tpl-status-detail/main/noon-tpl-status-detail.user.js
+// @downloadURL  https://raw.githubusercontent.com/husseinmahgoub5-netizen/noon-tpl-status-detail/main/noon-tpl-status-detail.user.js
+// @match        https://express-control.noon.team/*
+// @run-at       document-idle
+// @grant        none
+// ==/UserScript==
+(function () {
+  'use strict';
+  if (window.__ntsdLoaded) return;
+  window.__ntsdLoaded = true;
+
+  var TAG = '[noon-tpl-tracker]';
+  var PAGE_CODE = 'tpl_status_detail';
+  var CARD_ID = 'ntsd-card';
+  var STYLE_ID = 'ntsd-style';
+  var LS_KEY = 'noonTplTracker.v1';
+  var OPEN_KEY = 'noonTplTracker.open';
+  var API = '/_svc/express-api-v1/control/report/tpl_status_detail'; // same endpoint the report page itself calls (GET ?noon_reference=<awb>)
+  var CONC_START = 8, CONC_MIN = 2, CONC_MAX = 16; // adaptive concurrency: halves on 429, creeps back up on success
+  var MAX_AWBS = 5000;
+  var REQ_TIMEOUT_MS = 15000;
+
+  function log() { try { console.log.apply(console, [TAG].concat([].slice.call(arguments))); } catch (e) {} }
+  function err() { try { console.error.apply(console, [TAG].concat([].slice.call(arguments))); } catch (e) {} }
+  function now() { return performance.now(); }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function str(v) { return v == null ? '' : String(v).trim(); }
+
+  /* ---------------- time helpers ---------------- */
+  function fmtLocal(ts) {
+    var d = new Date(ts), hr = d.getHours();
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(hr % 12 || 12) + ':' + pad2(d.getMinutes()) + ' ' + (hr >= 12 ? 'PM' : 'AM');
+  }
+  function parseUtc(v) { // event_timestamp is UTC without a timezone suffix
+    if (!v) return 0;
+    var s = String(v).trim();
+    if (/^\d{4}-\d{2}-\d{2} /.test(s)) s = s.replace(' ', 'T');
+    if (!/(z|[+-]\d{2}:?\d{2})$/i.test(s)) s += 'Z';
+    var t = Date.parse(s);
+    return isNaN(t) ? 0 : t;
+  }
+  function parseLocal(v) { // scanTime is local (Cairo) time
+    if (!v) return 0;
+    var t = Date.parse(String(v).trim().replace(' ', 'T'));
+    return isNaN(t) ? 0 : t;
+  }
+  function ago(ts) {
+    if (!ts) return '';
+    var mins = Math.floor(Math.max(0, Date.now() - ts) / 60000);
+    if (mins < 1) return '<1m';
+    if (mins < 60) return mins + 'm';
+    var hrs = Math.floor(mins / 60), m = mins % 60;
+    if (hrs < 24) return hrs + 'h ' + m + 'm';
+    return Math.floor(hrs / 24) + 'd ' + (hrs % 24) + 'h';
+  }
+
+  /* ---------------- input parsing ---------------- */
+  function parseAwbs(text) {
+    var seen = {}, out = [];
+    String(text || '').split(/[\s,;|]+/).forEach(function (tok) {
+      tok = tok.replace(/^["']+|["']+$/g, '');
+      if (!tok) return;
+      var k = tok.toLowerCase();
+      if (seen[k]) return;
+      seen[k] = 1;
+      out.push({ key: k, awb: tok });
+    });
+    return out;
+  }
+
+  /* ---------------- state ---------------- */
+  var results = {};       // key -> compact result
+  var currentList = [];   // [{key, awb}] in the order pasted
+  var taValue = '';
+  var activeFilter = null; // null | 'found' | 'multi' | 'noref' | 'notfound' | 'error'
+  var running = false;
+  var pending = {};
+  var card = null, ui = null;
+  var origFetch = null;
+  var learnedFacility = '';
+
+  /* ---------------- learn the x-facility header the page itself sends ---------------- */
+  function learnFrom(h) {
+    try {
+      if (!h) return;
+      if (typeof h.get === 'function') { var v = h.get('x-facility'); if (v) learnedFacility = String(v); }
+      else if (Array.isArray(h)) { h.forEach(function (p) { if (p && String(p[0]).toLowerCase() === 'x-facility') learnedFacility = String(p[1]); }); }
+      else { for (var k in h) { if (String(k).toLowerCase() === 'x-facility') learnedFacility = String(h[k]); } }
+    } catch (e) {}
+  }
+  try {
+    origFetch = window.fetch;
+    if (typeof origFetch === 'function') {
+      window.fetch = function (input, init) {
+        try { if (input && input.headers) learnFrom(input.headers); if (init && init.headers) learnFrom(init.headers); } catch (e) {}
+        return origFetch.apply(this, arguments);
+      };
+    }
+    var origSRH = XMLHttpRequest.prototype.setRequestHeader;
+    XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
+      try { if (String(k).toLowerCase() === 'x-facility') learnedFacility = String(v); } catch (e) {}
+      return origSRH.apply(this, arguments);
+    };
+  } catch (e) { err('hook failed', e); }
+
+  function currentHub() { // the facility picked in the page header, e.g. CAI-G5
+    var c = document.querySelectorAll('[role="combobox"]');
+    for (var i = 0; i < c.length; i++) { var t = (c[i].textContent || '').trim(); if (/^[A-Z]{2,4}-[A-Z0-9]+$/.test(t)) return t; }
+    return '';
+  }
+
+  /* ---------------- one lookup ---------------- */
+  async function fetchOne(awb) {
+    if (typeof origFetch !== 'function') return { error: 'fetch unavailable' };
+    var headers = { 'accept': '*/*', 'content-type': 'application/json' };
+    var fac = currentHub() || learnedFacility;
+    if (fac) headers['x-facility'] = fac;
+    var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    var to = setTimeout(function () { if (ctl) ctl.abort(); }, REQ_TIMEOUT_MS);
+    try {
+      var res = await origFetch.call(window, API + '?noon_reference=' + encodeURIComponent(awb), { method: 'GET', headers: headers, credentials: 'same-origin', signal: ctl ? ctl.signal : undefined });
+      if (res.status === 429) return { rate: true };
+      if (res.status === 401 || res.status === 403) return { auth: true, error: 'HTTP ' + res.status };
+      if (!res.ok) return { error: 'HTTP ' + res.status };
+      return { json: await res.json() };
+    } catch (e) { return { error: e && e.name === 'AbortError' ? 'timeout' : String((e && e.message) || e) }; }
+    finally { clearTimeout(to); }
+  }
+
+  function summarize(json, awb) {
+    var rows = json && Array.isArray(json.rows) ? json.rows : (Array.isArray(json) ? json : []);
+    var r = { awb: awb, at: Date.now(), n: rows.length, refs: [], carrier: '', service: '', status: '', scan: '', loc: '', ts: 0, state: 'notfound' };
+    if (!rows.length) return r;
+    var latest = null, latestTs = -1;
+    rows.forEach(function (x) {
+      var ref = str(x.reference_nr);
+      if (ref && r.refs.indexOf(ref) < 0) r.refs.push(ref);
+      var ts = parseUtc(x.event_timestamp) || parseLocal(x.scanTime);
+      if (ts > latestTs) { latestTs = ts; latest = x; }
+    });
+    latest = latest || rows[0];
+    r.carrier = str(latest.carrier || rows[0].carrier);
+    r.service = str(latest.service_type || rows[0].service_type);
+    r.status = str(latest.status || rows[0].status);
+    r.scan = str(latest.scanType || latest.carrier_status);
+    r.loc = str(latest.scanNetworkName);
+    r.ts = latestTs > 0 ? latestTs : 0;
+    r.state = r.refs.length > 1 ? 'multi' : (r.refs.length === 1 ? 'found' : 'noref');
+    return r;
+  }
+
+  /* ---------------- persistence ---------------- */
+  var saveTimer = null;
+  function persist() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(function () {
+      try { localStorage.setItem(LS_KEY, JSON.stringify({ v: 1, text: taValue, results: results, savedAt: Date.now() })); }
+      catch (e) { err('save failed', e); }
+    }, 250);
+  }
+  function restore() {
+    try {
+      var raw = localStorage.getItem(LS_KEY);
+      if (!raw) return;
+      var o = JSON.parse(raw);
+      if (o && o.v === 1) { taValue = o.text || ''; results = o.results || {}; currentList = parseAwbs(taValue); }
+    } catch (e) { err('restore failed', e); }
+  }
+  function readOpen() { try { return localStorage.getItem(OPEN_KEY) === '1'; } catch (e) { return false; } }
+
+  /* ---------------- rows ---------------- */
+  var LABEL = { found: 'Found', multi: 'Multiple refs', noref: 'No reference', notfound: 'Not found', error: 'Error' };
+  var COLOR = { found: '#d6f5d6', multi: '#ffd0cb', noref: '#fff4bf', notfound: '#eceef2', error: '#ffdbe5' };
+  var ORDER = ['found', 'multi', 'noref', 'notfound', 'error'];
+
+  function allRows() {
+    return currentList.map(function (it) {
+      var r = results[it.key];
+      var row = { key: it.key, awb: it.awb, state: 'unchecked', refs: [], carrier: '', service: '', status: '', scan: '', loc: '', ts: 0, n: 0, err: '' };
+      if (pending[it.key]) { row.state = 'pending'; return row; }
+      if (!r) return row;
+      row.state = r.state || 'error'; row.refs = r.refs || []; row.carrier = r.carrier || ''; row.service = r.service || '';
+      row.status = r.status || ''; row.scan = r.scan || ''; row.loc = r.loc || ''; row.ts = r.ts || 0; row.n = r.n || 0; row.err = r.err || '';
+      return row;
+    });
+  }
+  function rowVisible(r) { return !activeFilter || r.state === activeFilter; }
+  function refsText(r, sep) { return r.refs.join(sep); }
+
+  /* ---------------- UI ---------------- */
+  function h(tag, props) {
+    var el = document.createElement(tag);
+    if (props) for (var k in props) {
+      var v = props[k];
+      if (k === 'class') el.className = v;
+      else if (k === 'style') el.style.cssText = v;
+      else if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), v);
+      else if (v !== false && v != null) el.setAttribute(k, v);
+    }
+    for (var i = 2; i < arguments.length; i++) {
+      var c = arguments[i];
+      if (c == null || c === false) continue;
+      el.appendChild(c.nodeType ? c : document.createTextNode(String(c)));
+    }
+    return el;
+  }
+  var CSS = [
+    '#ntsd-card{background:#fff;border:1px solid #e2e5f1;border-radius:10px;padding:12px 14px;margin:12px 0;font-family:"Segoe UI",Arial,sans-serif;font-size:13px;color:#404553;box-sizing:border-box;max-width:100%}',
+    '#ntsd-card *{box-sizing:border-box}',
+    '#ntsd-card .ntsd-head{display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none;outline:none}',
+    '#ntsd-card.ntsd-open .ntsd-head{margin-bottom:8px}',
+    '#ntsd-card .ntsd-title{font-weight:600;font-size:14px}',
+    '#ntsd-card .ntsd-chev{display:inline-block;width:14px;color:#7e859b;font-size:12px}',
+    '#ntsd-card .ntsd-sum{margin-left:auto;font-size:12px;color:#7e859b}',
+    '#ntsd-card:not(.ntsd-open) .ntsd-body{display:none}',
+    '#ntsd-card:not(.ntsd-open){padding-top:9px;padding-bottom:9px}',
+    '#ntsd-card textarea{width:100%;min-height:84px;max-height:240px;resize:vertical;border:1px solid #e2e5f1;border-radius:6px;padding:8px 10px;font:12.5px/1.4 Consolas,"Segoe UI",monospace;color:#404553}',
+    '#ntsd-card .ntsd-btns{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}',
+    '#ntsd-card button.ntsd-b{border:1px solid #cfd4e6;background:#fff;color:#404553;border-radius:6px;padding:6px 12px;font:600 12.5px "Segoe UI",Arial,sans-serif;cursor:pointer}',
+    '#ntsd-card button.ntsd-b:hover{background:#f3f5fb}',
+    '#ntsd-card button.ntsd-b:disabled{opacity:.5;cursor:default}',
+    '#ntsd-card button.ntsd-p{background:#3866df;border-color:#3866df;color:#fff}',
+    '#ntsd-card button.ntsd-p:hover{background:#2f57c0}',
+    '#ntsd-card .ntsd-prog{min-height:18px;color:#5b6477;font-size:12.5px;margin:2px 0 8px}',
+    '#ntsd-card .ntsd-counts{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}',
+    '#ntsd-card .ntsd-cnt{border-radius:12px;padding:3px 10px;font-size:12px;font-weight:600;color:#2b3440}',
+    '#ntsd-card .ntsd-cnt.z{opacity:.45}',
+    '#ntsd-card .ntsd-cnt.ntsd-click{cursor:pointer;user-select:none;outline:none}',
+    '#ntsd-card .ntsd-cnt.ntsd-click:hover{filter:brightness(.95)}',
+    '#ntsd-card .ntsd-cnt.z.ntsd-click{cursor:default}',
+    '#ntsd-card .ntsd-cnt.act{box-shadow:0 0 0 2px #3866df;opacity:1}',
+    '#ntsd-card .ntsd-wrap{overflow-x:auto}',
+    '#ntsd-card table.ntsd-t{width:100%;border-collapse:collapse}',
+    '#ntsd-card .ntsd-t th{text-align:left;font-size:11.5px;color:#7e859b;font-weight:600;padding:6px 8px;border-bottom:1px solid #e2e5f1;white-space:nowrap}',
+    '#ntsd-card .ntsd-t td{padding:6px 8px;border-bottom:1px solid rgba(0,0,0,.06);vertical-align:top;color:#2b3440}',
+    '#ntsd-card .ntsd-copy{cursor:pointer;font-family:Consolas,monospace;font-weight:600;white-space:nowrap}',
+    '#ntsd-card .ntsd-copy:hover{text-decoration:underline}',
+    '#ntsd-card .ntsd-sub{font-size:11px;color:#5b6477}',
+    '#ntsd-card .ntsd-multi{display:inline-block;margin-left:6px;padding:1px 8px;border-radius:999px;background:#d93025;color:#fff;font-size:11px;font-weight:700}',
+    '#ntsd-card .ntsd-ago{display:inline-block;margin-left:8px;padding:1px 9px;border-radius:999px;background:rgba(255,255,255,.85);color:#17406b;font-size:11px;font-weight:700;white-space:nowrap;vertical-align:1px;box-shadow:0 0 0 1px rgba(0,0,0,.07)}',
+    '#ntsd-card .ntsd-re{border:0;background:transparent;cursor:pointer;font-size:15px;color:#3866df;padding:0 4px}',
+    '#ntsd-card .ntsd-re:disabled{opacity:.4;cursor:default}',
+    '#ntsd-card .ntsd-empty td{text-align:center;color:#7e859b;padding:14px}',
+    '@media (max-width:640px){#ntsd-card{padding:10px}#ntsd-card .ntsd-c-hide{display:none}#ntsd-card .ntsd-t td,#ntsd-card .ntsd-t th{padding:5px 5px;font-size:12px}}'
+  ].join('\n');
+
+  function copyText(text) {
+    function fallback() {
+      var ta = h('textarea', { style: 'position:fixed;left:-9999px;top:0' });
+      ta.value = text; document.body.appendChild(ta); ta.select();
+      try { document.execCommand('copy'); } catch (e) {}
+      ta.remove();
+    }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).catch(fallback);
+      else fallback();
+    } catch (e) { fallback(); }
+  }
+  function setProg(t) { if (ui) ui.prog.textContent = t; }
+
+  function filterName() { return activeFilter ? (LABEL[activeFilter] || activeFilter) : ''; }
+  function setFilter(key) { activeFilter = (key === activeFilter) ? null : key; render(); }
+  function chip(label, key, n, style, title) {
+    var on = key !== null && activeFilter === key;
+    var ok = n || on || key === null;
+    return h('span', {
+      class: 'ntsd-cnt ntsd-click' + (n || key === null ? '' : ' z') + (on ? ' act' : ''), style: style, title: title || (key === null ? 'Show all' : 'Click to filter / click again to clear'),
+      role: 'button', tabindex: '0', 'aria-pressed': on ? 'true' : 'false',
+      onclick: function () { if (ok) setFilter(key); },
+      onkeydown: function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); if (ok) setFilter(key); } }
+    }, label + ' ' + n);
+  }
+
+  var renderTimer = null;
+  function scheduleRender() {
+    if (renderTimer) return;
+    var delay = currentList.length > 300 ? 400 : 80;
+    renderTimer = setTimeout(function () { renderTimer = null; render(); }, delay);
+  }
+
+  function render() {
+    if (!ui) return;
+    try {
+      var rows = allRows();
+      var counts = {}; ORDER.forEach(function (s) { counts[s] = 0; });
+      rows.forEach(function (r) { if (counts[r.state] != null) counts[r.state]++; });
+      var shown = rows.filter(rowVisible);
+      ui.sum.textContent = rows.length ? (activeFilter ? shown.length + ' of ' + rows.length + ' AWBs \u00b7 ' + filterName() : rows.length + ' AWBs') + (running ? ' \u00b7 running...' : '') : '';
+      ui.counts.textContent = '';
+      ui.counts.appendChild(chip('Total', null, rows.length, 'background:#eef0f7', 'Show all'));
+      ORDER.forEach(function (s) { ui.counts.appendChild(chip(LABEL[s], s, counts[s], 'background:' + COLOR[s] + (s === 'multi' ? ';color:#a4160c' : ''))); });
+      ui.tbody.textContent = '';
+      if (!shown.length && rows.length) ui.tbody.appendChild(h('tr', { class: 'ntsd-empty' }, h('td', { colspan: '9' }, 'No rows match this filter')));
+      shown.forEach(function (r) {
+        var bg = r.state === 'found' ? '' : (COLOR[r.state] ? 'background:' + COLOR[r.state] : '');
+        var tr = h('tr', { style: bg });
+        tr.appendChild(h('td', { class: 'ntsd-copy', title: 'Click to copy', onclick: function () { copyText(r.awb); setProg('Copied ' + r.awb); } }, r.awb));
+        var refCell = h('td');
+        if (r.state === 'pending') refCell.appendChild(document.createTextNode('...'));
+        else if (r.refs.length) {
+          r.refs.forEach(function (ref, i) {
+            refCell.appendChild(h('div', { class: 'ntsd-copy', title: 'Click to copy', onclick: function () { copyText(ref); setProg('Copied ' + ref); } }, ref, (i === 0 && r.refs.length > 1) ? h('span', { class: 'ntsd-multi', title: 'This AWB has more than one reference_nr' }, 'multiple') : null));
+          });
+        } else {
+          refCell.appendChild(document.createTextNode('-'));
+          var note = r.state === 'notfound' ? 'not found' : r.state === 'noref' ? 'rows found but reference_nr is empty' : r.state === 'error' ? r.err : r.state === 'unchecked' ? 'not checked' : '';
+          if (note) refCell.appendChild(h('div', { class: 'ntsd-sub' }, note));
+        }
+        tr.appendChild(refCell);
+        tr.appendChild(h('td', { class: 'ntsd-c-hide' }, r.carrier || '-'));
+        tr.appendChild(h('td', { class: 'ntsd-c-hide' }, r.service || '-'));
+        tr.appendChild(h('td', null, r.status || '-'));
+        tr.appendChild(h('td', null, r.scan || '-', r.loc ? h('div', { class: 'ntsd-sub' }, r.loc) : null));
+        tr.appendChild(h('td', { class: 'ntsd-c-hide' }, r.ts ? h('div', null, fmtLocal(r.ts), h('span', { class: 'ntsd-ago', title: 'Time since the last scan' }, ago(r.ts) + ' ago')) : '-'));
+        tr.appendChild(h('td', null, h('button', { class: 'ntsd-re', title: 'Re-check', disabled: running ? 'disabled' : false, onclick: function () { if (!running) runKeys([r.key]); } }, '\u21bb')));
+        ui.tbody.appendChild(tr);
+      });
+      ui.btnTrack.disabled = running; ui.btnClear.disabled = running;
+    } catch (e) { err('render', e); }
+  }
+
+  function toTSV() {
+    var lines = [['AWB', 'Reference nr', 'Carrier', 'Service type', 'Status', 'Last scan', 'Location', 'Last scan time', 'Ago', 'Rows', 'Result'].join('\t')];
+    allRows().filter(rowVisible).forEach(function (r) {
+      lines.push([r.awb, refsText(r, ' | '), r.carrier, r.service, r.status, r.scan, r.loc, r.ts ? fmtLocal(r.ts) : '', r.ts ? ago(r.ts) : '', r.n || '', LABEL[r.state] || r.state]
+        .map(function (x) { return String(x == null ? '' : x).replace(/[\t\r\n]+/g, ' '); }).join('\t'));
+    });
+    return lines.join('\n');
+  }
+  function refsColumn() { // one line per AWB, in the order pasted (always every AWB, ignores the filter) - paste next to the AWB list
+    return allRows().map(function (r) { return refsText(r, ' | '); }).join('\n');
+  }
+
+  function applyOpen(o) {
+    if (!card || !ui) return;
+    card.classList.toggle('ntsd-open', o);
+    ui.chev.textContent = o ? '\u25be' : '\u25b8';
+    ui.head.setAttribute('aria-expanded', o ? 'true' : 'false');
+  }
+  function toggleOpen() {
+    var o = !(card && card.classList.contains('ntsd-open'));
+    applyOpen(o);
+    try { localStorage.setItem(OPEN_KEY, o ? '1' : '0'); } catch (e) {}
+  }
+
+  function build() {
+    var ta = h('textarea', { placeholder: 'Paste AWBs here: one per line or separated by comma / space / ; / |', spellcheck: 'false' });
+    ta.value = taValue;
+    ta.addEventListener('input', function () { taValue = ta.value; persist(); });
+    var btnTrack = h('button', { class: 'ntsd-b ntsd-p', type: 'button', onclick: trackAll }, 'Track all');
+    var btnCopy = h('button', { class: 'ntsd-b', type: 'button', onclick: function () { copyText(toTSV()); setProg('Table copied (TSV)' + (activeFilter ? ' - filtered: ' + filterName() : '')); } }, 'Copy table');
+    var btnRefs = h('button', { class: 'ntsd-b', type: 'button', title: 'Copies only the reference_nr column, one line per AWB in the order you pasted them', onclick: function () { copyText(refsColumn()); setProg('reference_nr column copied (' + currentList.length + ' lines, same order as the AWB list)'); } }, 'Copy reference_nr');
+    var btnClear = h('button', { class: 'ntsd-b', type: 'button', onclick: clearAll }, 'Clear');
+    var prog = h('div', { class: 'ntsd-prog' });
+    var counts = h('div', { class: 'ntsd-counts' });
+    var tbody = h('tbody');
+    var table = h('table', { class: 'ntsd-t' },
+      h('thead', null, h('tr', null, h('th', null, 'AWB'), h('th', null, 'Reference nr'), h('th', { class: 'ntsd-c-hide' }, 'Carrier'), h('th', { class: 'ntsd-c-hide' }, 'Service type'), h('th', null, 'Status'), h('th', null, 'Last scan'), h('th', { class: 'ntsd-c-hide' }, 'Last event'), h('th', null, ''))),
+      tbody);
+    var chev = h('span', { class: 'ntsd-chev' }, '\u25b8');
+    var sum = h('span', { class: 'ntsd-sum' });
+    var head = h('div', { class: 'ntsd-head', role: 'button', tabindex: '0', title: 'Show / hide the tracker', onclick: toggleOpen,
+      onkeydown: function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggleOpen(); } } },
+      chev, h('span', { class: 'ntsd-title' }, 'TPL bulk tracker (AWB \u2192 reference_nr)'), sum);
+    var body = h('div', { class: 'ntsd-body' }, ta, h('div', { class: 'ntsd-btns' }, btnTrack, btnCopy, btnRefs, btnClear), prog, counts, h('div', { class: 'ntsd-wrap' }, table));
+    var el = h('div', { id: CARD_ID }, head, body);
+    ui = { head: head, chev: chev, sum: sum, ta: ta, btnTrack: btnTrack, btnCopy: btnCopy, btnClear: btnClear, prog: prog, counts: counts, tbody: tbody };
+    return el;
+  }
+
+  /* ---------------- running the lookups ---------------- */
+  function displayOf(key) {
+    var it = currentList.filter(function (x) { return x.key === key; })[0];
+    return it ? it.awb : key;
+  }
+  async function runKeys(keys) {
+    if (running) return;
+    running = true;
+    keys.forEach(function (k) { pending[k] = 1; });
+    render();
+    var t0 = now();
+    var q = keys.slice(), tries = {}, inflight = 0, limit = CONC_START, okStreak = 0, backoffUntil = 0, hits = 0, stop = false;
+    var out = { n: 0, errs: 0, rate: false, auth: false };
+    await new Promise(function (resolve) {
+      function pump() {
+        if (stop || !q.length) { if (inflight === 0) resolve(); return; }
+        var wait = backoffUntil - now();
+        if (wait > 0) { setTimeout(pump, wait + 5); return; }
+        while (inflight < limit && q.length) launch(q.shift());
+      }
+      async function launch(k) {
+        inflight++;
+        var awb = displayOf(k);
+        var r = await fetchOne(awb);
+        inflight--;
+        if (r.rate) { // rate limited: the AWB is retried, never dropped; one backoff per wave, give up after 6 waves in a row
+          q.unshift(k);
+          if (now() >= backoffUntil) {
+            hits++; okStreak = 0; limit = Math.max(CONC_MIN, Math.floor(limit / 2));
+            backoffUntil = now() + Math.min(1200 * Math.pow(2, hits - 1), 8000);
+            if (hits >= 6) { stop = true; out.rate = true; }
+          }
+          pump(); return;
+        }
+        hits = 0;
+        if (r.auth) { stop = true; out.auth = true; }
+        if (r.json) {
+          try { results[k] = summarize(r.json, awb); }
+          catch (e) { out.errs++; err(e); results[k] = { awb: awb, state: 'error', err: 'unexpected response', refs: [], at: Date.now() }; }
+        } else if (r.error && !r.auth && (tries[k] = (tries[k] || 0) + 1) < 2) {
+          q.push(k); // one retry for a transient failure (timeout / network)
+          pump(); return;
+        } else {
+          out.errs++;
+          results[k] = { awb: awb, state: 'error', err: r.error || 'failed', refs: [], at: Date.now() };
+        }
+        out.n++;
+        delete pending[k];
+        okStreak++; if (okStreak >= 8 && limit < CONC_MAX) { limit++; okStreak = 0; }
+        setProg('Looking up ' + out.n + '/' + keys.length + ': ' + awb);
+        scheduleRender();
+        pump();
+      }
+      pump();
+    });
+    keys.forEach(function (k) {
+      if (pending[k]) {
+        results[k] = { awb: displayOf(k), state: 'error', err: out.auth ? 'session expired - refresh the page / log in again' : 'skipped (rate limited) - press Track all again', refs: [], at: Date.now() };
+        delete pending[k];
+      }
+    });
+    running = false;
+    render(); persist();
+    var notes = [];
+    if (out.errs) notes.push(out.errs + ' errors');
+    if (out.rate) notes.push('rate limited (429)');
+    if (out.auth) notes.push('session expired');
+    setProg('Done: ' + keys.length + ' AWBs in ' + ((now() - t0) / 1000).toFixed(1) + 's' + (notes.length ? ' (' + notes.join('; ') + ')' : ''));
+  }
+  function trackAll() {
+    try {
+      if (running) return;
+      taValue = ui.ta.value;
+      var list = parseAwbs(taValue);
+      if (!list.length) { setProg('Paste at least one AWB first'); return; }
+      var skipped = 0;
+      if (list.length > MAX_AWBS) { skipped = list.length - MAX_AWBS; list = list.slice(0, MAX_AWBS); }
+      currentList = list; activeFilter = null;
+      persist();
+      if (skipped) setProg('Only the first ' + MAX_AWBS + ' AWBs are checked (' + skipped + ' skipped)');
+      runKeys(list.map(function (x) { return x.key; }));
+    } catch (e) { err(e); }
+  }
+  function clearAll() {
+    if (running) return;
+    results = {}; currentList = []; taValue = ''; activeFilter = null;
+    if (ui) ui.ta.value = '';
+    try { localStorage.removeItem(LS_KEY); } catch (e) {}
+    setProg('Cleared'); render();
+  }
+
+  /* ---------------- mounting (the Control app is a single-page app) ---------------- */
+  function titleEl() {
+    var hs = document.querySelectorAll('h1,h2,h3,h4,h5,h6');
+    for (var i = 0; i < hs.length; i++) { if (hs[i].textContent.trim().toLowerCase() === PAGE_CODE) return hs[i]; }
+    return null;
+  }
+  function inputEl() { // the "3PL reference number?" box is unique to this report
+    var ins = document.querySelectorAll('input');
+    for (var i = 0; i < ins.length; i++) { if (/3PL reference number/i.test(ins[i].getAttribute('placeholder') || '')) return ins[i]; }
+    return null;
+  }
+  function urlMatch() {
+    var p = location.pathname.replace(/\/+$/, '').split('/');
+    return p[p.length - 1] === PAGE_CODE && p.indexOf('reports') >= 0;
+  }
+  function removeCard() {
+    var olds = document.querySelectorAll('#' + CARD_ID);
+    for (var i = 0; i < olds.length; i++) olds[i].remove();
+    card = null; ui = null;
+  }
+  function mount(titleNode, inputNode) {
+    removeCard();
+    if (!document.getElementById(STYLE_ID)) { var st = h('style', { id: STYLE_ID }); st.textContent = CSS; document.head.appendChild(st); }
+    card = build();
+    if (titleNode && titleNode.parentElement && titleNode.parentElement.parentElement) {
+      var row = titleNode.parentElement; // back arrow + report name row
+      row.parentElement.insertBefore(card, row.nextSibling);
+    } else if (inputNode) {
+      var anchor = inputNode.closest('.MuiPaper-root') || inputNode.closest('form') || inputNode.parentElement;
+      if (!anchor || !anchor.parentElement) { card = null; ui = null; return; }
+      anchor.parentElement.insertBefore(card, anchor);
+    } else { card = null; ui = null; return; }
+    applyOpen(readOpen());
+    render();
+  }
+  function ensure() {
+    try {
+      var t = titleEl(), inp = inputEl();
+      var onPage = !!t || !!inp || urlMatch();
+      if (!onPage) { if (card) removeCard(); return; }
+      if (!t && !inp) return; // URL says so but the page has not drawn yet
+      if (card && card.isConnected && ui) return;
+      mount(t, inp);
+    } catch (e) { err('ensure', e); }
+  }
+  var ensureTimer = null;
+  function schedEnsure() { clearTimeout(ensureTimer); ensureTimer = setTimeout(ensure, 200); }
+
+  try {
+    restore();
+    var mo = new MutationObserver(function () { if (!card || !card.isConnected) schedEnsure(); });
+    mo.observe(document.body, { childList: true, subtree: true });
+    ['pushState', 'replaceState'].forEach(function (m) {
+      var o = history[m];
+      history[m] = function () { var r = o.apply(this, arguments); schedEnsure(); return r; };
+    });
+    window.addEventListener('popstate', schedEnsure);
+    setInterval(ensure, 1500);
+    ensure();
+    log('ready');
+  } catch (e) { err('init failed', e); }
+})();
