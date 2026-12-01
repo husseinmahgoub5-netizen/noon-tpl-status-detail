@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         noon TPL Status Detail - bulk AWB to reference_nr
 // @namespace    hussein.noon.tools
-// @version      1.1.0
+// @version      1.2.0
 // @description  Paste many AWBs (or CR numbers) on the tpl_status_detail report and get the 3PL reference_nr of each one (plus carrier, status and last scan) in one table.
 // @author       husseinmahgoub5-netizen
 // @homepageURL  https://github.com/husseinmahgoub5-netizen/noon-tpl-status-detail
@@ -23,7 +23,7 @@
   var LS_KEY = 'noonTplTracker.v1';
   var OPEN_KEY = 'noonTplTracker.open';
   var API = '/_svc/express-api-v1/control/report/tpl_status_detail'; // same endpoint the report page itself calls (GET ?noon_reference=<awb>)
-  var CREQ_API = '/_svc/express-api-v1/control/search/creq-leg';     // same search the Control header search uses (POST {client_ref}); resolves a CR number to its Client Reference
+  var CREQ_API = '/_svc/express-api-v1/control/search/creq-leg';     // same search the Control header search uses for a CR number (POST {creq_nr}); gives the CR's Client Reference
   var CR_RE = /^CR\d{2}N\d{2}M\d+$/i;                                 // CR02N02M10266366565: not accepted by the TPL report, needs the Client Reference (RPK-...)
   var CONC_START = 8, CONC_MIN = 2, CONC_MAX = 16; // adaptive concurrency: halves on 429, creeps back up on success
   var MAX_AWBS = 5000;
@@ -148,14 +148,16 @@
     var ctl = typeof AbortController === 'function' ? new AbortController() : null;
     var to = setTimeout(function () { if (ctl) ctl.abort(); }, REQ_TIMEOUT_MS);
     try {
-      var res = await origFetch.call(window, CREQ_API, { method: 'POST', headers: headers, body: JSON.stringify({ client_ref: cr }), credentials: 'same-origin', signal: ctl ? ctl.signal : undefined });
+      var res = await origFetch.call(window, CREQ_API, { method: 'POST', headers: headers, body: JSON.stringify({ creq_nr: cr }), credentials: 'same-origin', signal: ctl ? ctl.signal : undefined });
       if (res.status === 429) return { rate: true };
       if (res.status === 401 || res.status === 403) return { auth: true, error: 'creq-leg HTTP ' + res.status };
       if (!res.ok) return { error: 'creq-leg HTTP ' + res.status };
-      var json = await res.json(), refs = [];
-      ((json && json.rows) || []).forEach(function (x) {
+      var json = await res.json(), refs = [], list = (json && Array.isArray(json.rows)) ? json.rows : [];
+      list.forEach(function (x) {
         [x && x.creq && x.creq.client_ref, x && x.creq_leg && x.creq_leg.client_ref].forEach(function (v) { v = str(v); if (v && refs.indexOf(v) < 0) refs.push(v); });
       });
+      if (!list.length) return { refs: [], note: 'no result in creq-leg for this CR' };
+      if (!refs.length) return { refs: [], note: 'creq-leg returned no client reference for this CR' };
       return { refs: refs };
     } catch (e) { return { error: e && e.name === 'AbortError' ? 'creq-leg timeout' : String((e && e.message) || e) }; }
     finally { clearTimeout(to); }
@@ -164,7 +166,7 @@
     if (!CR_RE.test(awb)) return fetchOne(awb);
     var rs = await resolveCr(awb);
     if (!rs.refs) return rs;
-    if (!rs.refs.length) return { json: { rows: [] }, via: [], note: 'not found in creq-leg' };
+    if (!rs.refs.length) return { json: { rows: [] }, via: [], note: rs.note || 'no result in creq-leg for this CR' };
     var rows = [];
     for (var i = 0; i < Math.min(rs.refs.length, 3); i++) {
       var r = await fetchOne(rs.refs[i]);
@@ -176,12 +178,14 @@
 
   function summarize(json, awb) {
     var rows = json && Array.isArray(json.rows) ? json.rows : (Array.isArray(json) ? json : []);
-    var r = { awb: awb, at: Date.now(), n: rows.length, refs: [], carrier: '', service: '', status: '', scan: '', loc: '', ts: 0, state: 'notfound' };
+    var r = { awb: awb, at: Date.now(), n: rows.length, refs: [], cref: [], carrier: '', service: '', status: '', scan: '', loc: '', ts: 0, state: 'notfound' };
     if (!rows.length) return r;
     var latest = null, latestTs = -1;
     rows.forEach(function (x) {
       var ref = str(x.reference_nr);
       if (ref && r.refs.indexOf(ref) < 0) r.refs.push(ref);
+      var cref = str(x.client_reference_nr);
+      if (cref && r.cref.indexOf(cref) < 0) r.cref.push(cref);
       var ts = parseUtc(x.event_timestamp) || parseLocal(x.scanTime);
       if (ts > latestTs) { latestTs = ts; latest = x; }
     });
@@ -223,10 +227,10 @@
   function allRows() {
     return currentList.map(function (it) {
       var r = results[it.key];
-      var row = { key: it.key, awb: it.awb, state: 'unchecked', refs: [], via: [], carrier: '', service: '', status: '', scan: '', loc: '', ts: 0, n: 0, err: '' };
+      var row = { key: it.key, awb: it.awb, state: 'unchecked', refs: [], via: [], cref: [], carrier: '', service: '', status: '', scan: '', loc: '', ts: 0, n: 0, err: '' };
       if (pending[it.key]) { row.state = 'pending'; return row; }
       if (!r) return row;
-      row.state = r.state || 'error'; row.refs = r.refs || []; row.via = r.via || []; row.carrier = r.carrier || ''; row.service = r.service || '';
+      row.state = r.state || 'error'; row.refs = r.refs || []; row.via = r.via || []; row.cref = (r.via && r.via.length) ? r.via : (r.cref || []); row.carrier = r.carrier || ''; row.service = r.service || '';
       row.status = r.status || ''; row.scan = r.scan || ''; row.loc = r.loc || ''; row.ts = r.ts || 0; row.n = r.n || 0; row.err = r.err || '';
       return row;
     });
@@ -341,7 +345,12 @@
       shown.forEach(function (r) {
         var bg = r.state === 'found' ? '' : (COLOR[r.state] ? 'background:' + COLOR[r.state] : '');
         var tr = h('tr', { style: bg });
-        tr.appendChild(h('td', { class: 'ntsd-copy', title: 'Click to copy', onclick: function () { copyText(r.awb); setProg('Copied ' + r.awb); } }, r.awb, r.via.length ? h('div', { class: 'ntsd-sub', title: 'Client Reference found in creq-leg and used for the report' }, '\u2192 ' + r.via.join(', ')) : null));
+        tr.appendChild(h('td', { class: 'ntsd-copy', title: 'Click to copy', onclick: function () { copyText(r.awb); setProg('Copied ' + r.awb); } }, r.awb));
+        var crCell = h('td');
+        if (r.state === 'pending') crCell.appendChild(document.createTextNode('...'));
+        else if (r.cref.length) r.cref.forEach(function (c) { crCell.appendChild(h('div', { class: 'ntsd-copy', title: r.via.length ? 'Client Reference found in creq-leg for the CR number - click to copy' : 'Client reference returned by the report - click to copy', onclick: function () { copyText(c); setProg('Copied ' + c); } }, c)); });
+        else crCell.appendChild(document.createTextNode('-'));
+        tr.appendChild(crCell);
         var refCell = h('td');
         if (r.state === 'pending') refCell.appendChild(document.createTextNode('...'));
         else if (r.refs.length) {
@@ -367,9 +376,9 @@
   }
 
   function toTSV() {
-    var lines = [['AWB', 'Client reference (from CR)', 'Reference nr', 'Carrier', 'Service type', 'Status', 'Last scan', 'Location', 'Last scan time', 'Ago', 'Rows', 'Result'].join('\t')];
+    var lines = [['AWB', 'Client Reference', 'Reference nr', 'Carrier', 'Service type', 'Status', 'Last scan', 'Location', 'Last scan time', 'Ago', 'Rows', 'Result'].join('\t')];
     allRows().filter(rowVisible).forEach(function (r) {
-      lines.push([r.awb, r.via.join(' | '), refsText(r, ' | '), r.carrier, r.service, r.status, r.scan, r.loc, r.ts ? fmtLocal(r.ts) : '', r.ts ? ago(r.ts) : '', r.n || '', LABEL[r.state] || r.state]
+      lines.push([r.awb, r.cref.join(' | '), refsText(r, ' | '), r.carrier, r.service, r.status, r.scan, r.loc, r.ts ? fmtLocal(r.ts) : '', r.ts ? ago(r.ts) : '', r.n || '', LABEL[r.state] || r.state]
         .map(function (x) { return String(x == null ? '' : x).replace(/[\t\r\n]+/g, ' '); }).join('\t'));
     });
     return lines.join('\n');
@@ -402,7 +411,7 @@
     var counts = h('div', { class: 'ntsd-counts' });
     var tbody = h('tbody');
     var table = h('table', { class: 'ntsd-t' },
-      h('thead', null, h('tr', null, h('th', null, 'AWB'), h('th', null, 'Reference nr'), h('th', { class: 'ntsd-c-hide' }, 'Carrier'), h('th', { class: 'ntsd-c-hide' }, 'Service type'), h('th', null, 'Status'), h('th', null, 'Last scan'), h('th', { class: 'ntsd-c-hide' }, 'Last event'), h('th', null, ''))),
+      h('thead', null, h('tr', null, h('th', null, 'AWB'), h('th', null, 'Client Reference'), h('th', null, 'Reference nr'), h('th', { class: 'ntsd-c-hide' }, 'Carrier'), h('th', { class: 'ntsd-c-hide' }, 'Service type'), h('th', null, 'Status'), h('th', null, 'Last scan'), h('th', { class: 'ntsd-c-hide' }, 'Last event'), h('th', null, ''))),
       tbody);
     var chev = h('span', { class: 'ntsd-chev' }, '\u25b8');
     var sum = h('span', { class: 'ntsd-sum' });
