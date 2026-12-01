@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         noon TPL Status Detail - bulk AWB to reference_nr
 // @namespace    hussein.noon.tools
-// @version      1.0.0
-// @description  Paste many AWBs on the tpl_status_detail report and get the 3PL reference_nr of each one (plus carrier, status and last scan) in one table.
+// @version      1.1.0
+// @description  Paste many AWBs (or CR numbers) on the tpl_status_detail report and get the 3PL reference_nr of each one (plus carrier, status and last scan) in one table.
 // @author       husseinmahgoub5-netizen
 // @homepageURL  https://github.com/husseinmahgoub5-netizen/noon-tpl-status-detail
 // @updateURL    https://raw.githubusercontent.com/husseinmahgoub5-netizen/noon-tpl-status-detail/main/noon-tpl-status-detail.user.js
@@ -23,6 +23,8 @@
   var LS_KEY = 'noonTplTracker.v1';
   var OPEN_KEY = 'noonTplTracker.open';
   var API = '/_svc/express-api-v1/control/report/tpl_status_detail'; // same endpoint the report page itself calls (GET ?noon_reference=<awb>)
+  var CREQ_API = '/_svc/express-api-v1/control/search/creq-leg';     // same search the Control header search uses (POST {client_ref}); resolves a CR number to its Client Reference
+  var CR_RE = /^CR\d{2}N\d{2}M\d+$/i;                                 // CR02N02M10266366565: not accepted by the TPL report, needs the Client Reference (RPK-...)
   var CONC_START = 8, CONC_MIN = 2, CONC_MAX = 16; // adaptive concurrency: halves on 429, creeps back up on success
   var MAX_AWBS = 5000;
   var REQ_TIMEOUT_MS = 15000;
@@ -85,15 +87,17 @@
   var pending = {};
   var card = null, ui = null;
   var origFetch = null;
-  var learnedFacility = '';
+  var learned = {};       // x-facility / n-hub / x-locale / x-platform copied from the page's own requests
+  var HDRS = { 'x-facility': 1, 'n-hub': 1, 'x-locale': 1, 'x-platform': 1 };
 
   /* ---------------- learn the x-facility header the page itself sends ---------------- */
+  function learnOne(k, v) { k = String(k).toLowerCase(); if (HDRS[k] && v != null && v !== '') learned[k] = String(v); }
   function learnFrom(h) {
     try {
       if (!h) return;
-      if (typeof h.get === 'function') { var v = h.get('x-facility'); if (v) learnedFacility = String(v); }
-      else if (Array.isArray(h)) { h.forEach(function (p) { if (p && String(p[0]).toLowerCase() === 'x-facility') learnedFacility = String(p[1]); }); }
-      else { for (var k in h) { if (String(k).toLowerCase() === 'x-facility') learnedFacility = String(h[k]); } }
+      if (typeof h.forEach === 'function' && !Array.isArray(h)) h.forEach(function (v, k) { learnOne(k, v); });
+      else if (Array.isArray(h)) h.forEach(function (p) { if (p) learnOne(p[0], p[1]); });
+      else { for (var k in h) learnOne(k, h[k]); }
     } catch (e) {}
   }
   try {
@@ -106,7 +110,7 @@
     }
     var origSRH = XMLHttpRequest.prototype.setRequestHeader;
     XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
-      try { if (String(k).toLowerCase() === 'x-facility') learnedFacility = String(v); } catch (e) {}
+      try { learnOne(k, v); } catch (e) {}
       return origSRH.apply(this, arguments);
     };
   } catch (e) { err('hook failed', e); }
@@ -121,7 +125,7 @@
   async function fetchOne(awb) {
     if (typeof origFetch !== 'function') return { error: 'fetch unavailable' };
     var headers = { 'accept': '*/*', 'content-type': 'application/json' };
-    var fac = currentHub() || learnedFacility;
+    var fac = currentHub() || learned['x-facility'];
     if (fac) headers['x-facility'] = fac;
     var ctl = typeof AbortController === 'function' ? new AbortController() : null;
     var to = setTimeout(function () { if (ctl) ctl.abort(); }, REQ_TIMEOUT_MS);
@@ -133,6 +137,41 @@
       return { json: await res.json() };
     } catch (e) { return { error: e && e.name === 'AbortError' ? 'timeout' : String((e && e.message) || e) }; }
     finally { clearTimeout(to); }
+  }
+
+  // CR number -> Client Reference(s): the same creq-leg search the header search runs (the report only accepts AWB / CIR reference / 3PL reference)
+  async function resolveCr(cr) {
+    if (typeof origFetch !== 'function') return { error: 'fetch unavailable' };
+    var headers = { 'accept': '*/*', 'content-type': 'application/json', 'x-locale': learned['x-locale'] || 'uae-en', 'x-platform': learned['x-platform'] || 'web' };
+    var hub = currentHub() || learned['n-hub'];
+    if (hub) headers['n-hub'] = hub;
+    var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    var to = setTimeout(function () { if (ctl) ctl.abort(); }, REQ_TIMEOUT_MS);
+    try {
+      var res = await origFetch.call(window, CREQ_API, { method: 'POST', headers: headers, body: JSON.stringify({ client_ref: cr }), credentials: 'same-origin', signal: ctl ? ctl.signal : undefined });
+      if (res.status === 429) return { rate: true };
+      if (res.status === 401 || res.status === 403) return { auth: true, error: 'creq-leg HTTP ' + res.status };
+      if (!res.ok) return { error: 'creq-leg HTTP ' + res.status };
+      var json = await res.json(), refs = [];
+      ((json && json.rows) || []).forEach(function (x) {
+        [x && x.creq && x.creq.client_ref, x && x.creq_leg && x.creq_leg.client_ref].forEach(function (v) { v = str(v); if (v && refs.indexOf(v) < 0) refs.push(v); });
+      });
+      return { refs: refs };
+    } catch (e) { return { error: e && e.name === 'AbortError' ? 'creq-leg timeout' : String((e && e.message) || e) }; }
+    finally { clearTimeout(to); }
+  }
+  async function lookup(awb) { // AWB / client reference: one request. CR number: resolve it first, then ask the report with the Client Reference
+    if (!CR_RE.test(awb)) return fetchOne(awb);
+    var rs = await resolveCr(awb);
+    if (!rs.refs) return rs;
+    if (!rs.refs.length) return { json: { rows: [] }, via: [], note: 'not found in creq-leg' };
+    var rows = [];
+    for (var i = 0; i < Math.min(rs.refs.length, 3); i++) {
+      var r = await fetchOne(rs.refs[i]);
+      if (!r.json) return r; // rate limit / auth / error: the whole CR is retried
+      rows = rows.concat(Array.isArray(r.json.rows) ? r.json.rows : []);
+    }
+    return { json: { rows: rows }, via: rs.refs };
   }
 
   function summarize(json, awb) {
@@ -184,10 +223,10 @@
   function allRows() {
     return currentList.map(function (it) {
       var r = results[it.key];
-      var row = { key: it.key, awb: it.awb, state: 'unchecked', refs: [], carrier: '', service: '', status: '', scan: '', loc: '', ts: 0, n: 0, err: '' };
+      var row = { key: it.key, awb: it.awb, state: 'unchecked', refs: [], via: [], carrier: '', service: '', status: '', scan: '', loc: '', ts: 0, n: 0, err: '' };
       if (pending[it.key]) { row.state = 'pending'; return row; }
       if (!r) return row;
-      row.state = r.state || 'error'; row.refs = r.refs || []; row.carrier = r.carrier || ''; row.service = r.service || '';
+      row.state = r.state || 'error'; row.refs = r.refs || []; row.via = r.via || []; row.carrier = r.carrier || ''; row.service = r.service || '';
       row.status = r.status || ''; row.scan = r.scan || ''; row.loc = r.loc || ''; row.ts = r.ts || 0; row.n = r.n || 0; row.err = r.err || '';
       return row;
     });
@@ -302,7 +341,7 @@
       shown.forEach(function (r) {
         var bg = r.state === 'found' ? '' : (COLOR[r.state] ? 'background:' + COLOR[r.state] : '');
         var tr = h('tr', { style: bg });
-        tr.appendChild(h('td', { class: 'ntsd-copy', title: 'Click to copy', onclick: function () { copyText(r.awb); setProg('Copied ' + r.awb); } }, r.awb));
+        tr.appendChild(h('td', { class: 'ntsd-copy', title: 'Click to copy', onclick: function () { copyText(r.awb); setProg('Copied ' + r.awb); } }, r.awb, r.via.length ? h('div', { class: 'ntsd-sub', title: 'Client Reference found in creq-leg and used for the report' }, '\u2192 ' + r.via.join(', ')) : null));
         var refCell = h('td');
         if (r.state === 'pending') refCell.appendChild(document.createTextNode('...'));
         else if (r.refs.length) {
@@ -311,7 +350,7 @@
           });
         } else {
           refCell.appendChild(document.createTextNode('-'));
-          var note = r.state === 'notfound' ? 'not found' : r.state === 'noref' ? 'rows found but reference_nr is empty' : r.state === 'error' ? r.err : r.state === 'unchecked' ? 'not checked' : '';
+          var note = r.state === 'notfound' ? (r.err || 'not found') : r.state === 'noref' ? 'rows found but reference_nr is empty' : r.state === 'error' ? r.err : r.state === 'unchecked' ? 'not checked' : '';
           if (note) refCell.appendChild(h('div', { class: 'ntsd-sub' }, note));
         }
         tr.appendChild(refCell);
@@ -328,9 +367,9 @@
   }
 
   function toTSV() {
-    var lines = [['AWB', 'Reference nr', 'Carrier', 'Service type', 'Status', 'Last scan', 'Location', 'Last scan time', 'Ago', 'Rows', 'Result'].join('\t')];
+    var lines = [['AWB', 'Client reference (from CR)', 'Reference nr', 'Carrier', 'Service type', 'Status', 'Last scan', 'Location', 'Last scan time', 'Ago', 'Rows', 'Result'].join('\t')];
     allRows().filter(rowVisible).forEach(function (r) {
-      lines.push([r.awb, refsText(r, ' | '), r.carrier, r.service, r.status, r.scan, r.loc, r.ts ? fmtLocal(r.ts) : '', r.ts ? ago(r.ts) : '', r.n || '', LABEL[r.state] || r.state]
+      lines.push([r.awb, r.via.join(' | '), refsText(r, ' | '), r.carrier, r.service, r.status, r.scan, r.loc, r.ts ? fmtLocal(r.ts) : '', r.ts ? ago(r.ts) : '', r.n || '', LABEL[r.state] || r.state]
         .map(function (x) { return String(x == null ? '' : x).replace(/[\t\r\n]+/g, ' '); }).join('\t'));
     });
     return lines.join('\n');
@@ -352,7 +391,7 @@
   }
 
   function build() {
-    var ta = h('textarea', { placeholder: 'Paste AWBs here: one per line or separated by comma / space / ; / |', spellcheck: 'false' });
+    var ta = h('textarea', { placeholder: 'Paste AWBs (PH...) or CR numbers (CR02N02M...) here: one per line or separated by comma / space / ; / |', spellcheck: 'false' });
     ta.value = taValue;
     ta.addEventListener('input', function () { taValue = ta.value; persist(); });
     var btnTrack = h('button', { class: 'ntsd-b ntsd-p', type: 'button', onclick: trackAll }, 'Track all');
@@ -399,7 +438,7 @@
       async function launch(k) {
         inflight++;
         var awb = displayOf(k);
-        var r = await fetchOne(awb);
+        var r = await lookup(awb);
         inflight--;
         if (r.rate) { // rate limited: the AWB is retried, never dropped; one backoff per wave, give up after 6 waves in a row
           q.unshift(k);
@@ -413,7 +452,7 @@
         hits = 0;
         if (r.auth) { stop = true; out.auth = true; }
         if (r.json) {
-          try { results[k] = summarize(r.json, awb); }
+          try { results[k] = summarize(r.json, awb); if (r.via && r.via.length) results[k].via = r.via; if (r.note) results[k].err = r.note; }
           catch (e) { out.errs++; err(e); results[k] = { awb: awb, state: 'error', err: 'unexpected response', refs: [], at: Date.now() }; }
         } else if (r.error && !r.auth && (tries[k] = (tries[k] || 0) + 1) < 2) {
           q.push(k); // one retry for a transient failure (timeout / network)
