@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         noon TPL Status Detail - bulk AWB to reference_nr
 // @namespace    hussein.noon.tools
-// @version      1.3.0
+// @version      1.4.0
 // @description  Paste many AWBs (or CR numbers) on the tpl_status_detail report and get the 3PL reference_nr of each one (plus client reference, customer phone with an Egyptian / not Egyptian check, carrier, status and last scan) in one table.
 // @author       husseinmahgoub5-netizen
 // @homepageURL  https://github.com/husseinmahgoub5-netizen/noon-tpl-status-detail
@@ -66,13 +66,12 @@
 
   /* ---------------- input parsing ---------------- */
   function parseAwbs(text) {
-    var seen = {}, out = [];
+    // duplicates are kept on purpose: every pasted line stays as its own row (duplicates share one lookup result)
+    var out = [];
     String(text || '').split(/[\s,;|]+/).forEach(function (tok) {
       tok = tok.replace(/^["']+|["']+$/g, '');
       if (!tok) return;
       var k = tok.toLowerCase();
-      if (seen[k]) return;
-      seen[k] = 1;
       out.push({ key: k, awb: tok });
     });
     return out;
@@ -208,6 +207,16 @@
     return bad;
   }
   function phoneKinds(r) { return r.phones.map(function (p) { return phoneInfo(p).kind; }); }
+  function phoneDisplay(raw) { // Egyptian numbers shown as +20-10-64257955 (copy/paste into the sheet keeps this shape)
+    var s = String(raw == null ? '' : raw).trim();
+    if (!s) return '';
+    var info = phoneInfo(s);
+    if (info.kind !== 'egy') return s;
+    var d = s.replace(/\D/g, '');
+    if (/^00/.test(d)) d = d.replace(/^00/, '');
+    if (d.indexOf('20') === 0) d = d.slice(2); else if (d.charAt(0) === '0') d = d.slice(1);
+    return d.length > 2 ? '+20-' + d.slice(0, 2) + '-' + d.slice(2) : s;
+  }
 
   async function lookup(awb) {
     if (CR_RE.test(awb)) { // CR number: the creq-leg search gives the Client Reference (asked to the report) and the phone, in one response
@@ -443,8 +452,8 @@
         var phCell = h('td', { class: 'ntsd-ph' });
         if (r.state === 'pending') phCell.appendChild(document.createTextNode('...'));
         else if (r.phones.length) r.phones.forEach(function (pn) {
-          var info = phoneInfo(pn);
-          phCell.appendChild(h('div', null, h('span', { class: 'ntsd-copy', title: 'Click to copy', onclick: function () { copyText(pn); setProg('Copied phone number'); } }, pn), h('div', { class: 'ntsd-pk ntsd-pk-' + info.kind, title: info.title }, info.label)));
+          var info = phoneInfo(pn), pd = phoneDisplay(pn);
+          phCell.appendChild(h('div', null, h('span', { class: 'ntsd-copy', title: 'Click to copy', onclick: function () { copyText(pd); setProg('Copied phone number'); } }, pd), h('div', { class: 'ntsd-pk ntsd-pk-' + info.kind, title: info.title }, info.label)));
         });
         else { phCell.appendChild(document.createTextNode('-')); phCell.title = r.pnote || 'Phone numbers are not saved in the browser - press Track all to load them'; if (r.pnote) phCell.appendChild(h('div', { class: 'ntsd-sub' }, r.pnote)); }
         tr.appendChild(phCell);
@@ -463,7 +472,7 @@
   function toTSV() {
     var lines = [['AWB', 'Client Reference', 'Reference nr', 'Phone number', 'Phone check', 'Carrier', 'Service type', 'Status', 'Last scan', 'Location', 'Last scan time', 'Ago', 'Rows', 'Result'].join('\t')];
     allRows().filter(rowVisible).forEach(function (r) {
-      lines.push([r.awb, r.cref.join(' | '), refsText(r, ' | '), r.phones.join(' | '), r.phones.map(function (pn) { return phoneInfo(pn).label; }).join(' | '), r.carrier, r.service, r.status, r.scan, r.loc, r.ts ? fmtLocal(r.ts) : '', r.ts ? ago(r.ts) : '', r.n || '', LABEL[r.state] || r.state]
+      lines.push([r.awb, r.cref.join(' | '), refsText(r, ' | '), r.phones.map(function (pn) { return phoneDisplay(pn); }).join(' | '), r.phones.map(function (pn) { return phoneInfo(pn).label; }).join(' | '), r.carrier, r.service, r.status, r.scan, r.loc, r.ts ? fmtLocal(r.ts) : '', r.ts ? ago(r.ts) : '', r.n || '', LABEL[r.state] || r.state]
         .map(function (x) { return String(x == null ? '' : x).replace(/[\t\r\n]+/g, ' '); }).join('\t'));
     });
     return lines.join('\n');
@@ -517,10 +526,12 @@
   async function runKeys(keys) {
     if (running) return;
     running = true;
-    keys.forEach(function (k) { pending[k] = 1; });
+    // a duplicated AWB is looked up once, but every pasted line keeps its own row
+    var uniq = [], qseen = {};
+    keys.forEach(function (k) { pending[k] = 1; if (!qseen[k]) { qseen[k] = 1; uniq.push(k); } });
     render();
     var t0 = now();
-    var q = keys.slice(), tries = {}, inflight = 0, limit = CONC_START, okStreak = 0, backoffUntil = 0, hits = 0, stop = false;
+    var q = uniq, tries = {}, inflight = 0, limit = CONC_START, okStreak = 0, backoffUntil = 0, hits = 0, stop = false;
     var out = { n: 0, errs: 0, rate: false, auth: false };
     await new Promise(function (resolve) {
       function pump() {
