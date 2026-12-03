@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         noon TPL Status Detail - bulk AWB to reference_nr
 // @namespace    hussein.noon.tools
-// @version      1.4.0
+// @version      1.5.0
 // @description  Paste many AWBs (or CR numbers) on the tpl_status_detail report and get the 3PL reference_nr of each one (plus client reference, customer phone with an Egyptian / not Egyptian check, carrier, status and last scan) in one table.
 // @author       husseinmahgoub5-netizen
 // @homepageURL  https://github.com/husseinmahgoub5-netizen/noon-tpl-status-detail
@@ -207,7 +207,7 @@
     return bad;
   }
   function phoneKinds(r) { return r.phones.map(function (p) { return phoneInfo(p).kind; }); }
-  function phoneDisplay(raw) { // Egyptian numbers shown as +20-10-64257955 (copy/paste into the sheet keeps this shape)
+  function phoneDisplay(raw) { // the tracker table shows Egyptian numbers as +20-10-64257955
     var s = String(raw == null ? '' : raw).trim();
     if (!s) return '';
     var info = phoneInfo(s);
@@ -216,6 +216,15 @@
     if (/^00/.test(d)) d = d.replace(/^00/, '');
     if (d.indexOf('20') === 0) d = d.slice(2); else if (d.charAt(0) === '0') d = d.slice(1);
     return d.length > 2 ? '+20-' + d.slice(0, 2) + '-' + d.slice(2) : s;
+  }
+  function phoneLocal(raw) { // the sheet copy pastes the same number as 01064257955 (starts with 0, so the sheet keeps it as text)
+    var s = String(raw == null ? '' : raw).trim();
+    var info = phoneInfo(s);
+    if (!s || info.kind !== 'egy') return s;
+    var d = s.replace(/\D/g, '');
+    if (/^00/.test(d)) d = d.replace(/^00/, '');
+    if (d.indexOf('20') === 0) d = d.slice(2); else if (d.charAt(0) === '0') d = d.slice(1);
+    return d.length > 2 ? '0' + d : s;
   }
 
   async function lookup(awb) {
@@ -453,7 +462,7 @@
         if (r.state === 'pending') phCell.appendChild(document.createTextNode('...'));
         else if (r.phones.length) r.phones.forEach(function (pn) {
           var info = phoneInfo(pn), pd = phoneDisplay(pn);
-          phCell.appendChild(h('div', null, h('span', { class: 'ntsd-copy', title: 'Click to copy', onclick: function () { copyText(pd); setProg('Copied phone number'); } }, pd), h('div', { class: 'ntsd-pk ntsd-pk-' + info.kind, title: info.title }, info.label)));
+          phCell.appendChild(h('div', null, h('span', { class: 'ntsd-copy', title: 'Click to copy (paste in the sheet as 01064257955)', onclick: function () { copyText("'" + phoneLocal(pn)); setProg('Copied phone number - paste and the sheet shows 01064257955'); } }, pd), h('div', { class: 'ntsd-pk ntsd-pk-' + info.kind, title: info.title }, info.label)));
         });
         else { phCell.appendChild(document.createTextNode('-')); phCell.title = r.pnote || 'Phone numbers are not saved in the browser - press Track all to load them'; if (r.pnote) phCell.appendChild(h('div', { class: 'ntsd-sub' }, r.pnote)); }
         tr.appendChild(phCell);
@@ -469,14 +478,22 @@
     } catch (e) { err('render', e); }
   }
 
-  function toTSV() {
-    var lines = [['AWB', 'Client Reference', 'Reference nr', 'Phone number', 'Phone check', 'Carrier', 'Service type', 'Status', 'Last scan', 'Location', 'Last scan time', 'Ago', 'Rows', 'Result'].join('\t')];
+  function tableRows() { // one array of cells per row, same content as the copied table (the phone column uses the sheet shape 01064257955)
+    var rows = [['AWB', 'Client Reference', 'Reference nr', 'Phone number', 'Phone check', 'Carrier', 'Service type', 'Status', 'Last scan', 'Location', 'Last scan time', 'Ago', 'Rows', 'Result']];
     allRows().filter(rowVisible).forEach(function (r) {
-      lines.push([r.awb, r.cref.join(' | '), refsText(r, ' | '), r.phones.map(function (pn) { return phoneDisplay(pn); }).join(' | '), r.phones.map(function (pn) { return phoneInfo(pn).label; }).join(' | '), r.carrier, r.service, r.status, r.scan, r.loc, r.ts ? fmtLocal(r.ts) : '', r.ts ? ago(r.ts) : '', r.n || '', LABEL[r.state] || r.state]
-        .map(function (x) { return String(x == null ? '' : x).replace(/[\t\r\n]+/g, ' '); }).join('\t'));
+      rows.push([r.awb, r.cref.join(' | '), refsText(r, ' | '), r.phones.map(function (pn) { return phoneLocal(pn); }).join(' | '), r.phones.map(function (pn) { return phoneInfo(pn).label; }).join(' | '), r.carrier, r.service, r.status, r.scan, r.loc, r.ts ? fmtLocal(r.ts) : '', r.ts ? ago(r.ts) : '', r.n || '', LABEL[r.state] || r.state]
+        .map(function (x) { return String(x == null ? '' : x).replace(/[\t\r\n]+/g, ' '); }));
     });
-    return lines.join('\n');
+    return rows;
   }
+  function toTSV() { // plain-text flavor: the phone gets a leading apostrophe so any sheet keeps 01064257955 as text (the sheet hides the apostrophe)
+    return tableRows().map(function (cells, i) {
+      if (i && cells[3]) { cells = cells.slice(); cells[3] = "'" + cells[3]; }
+      return cells.join('\t');
+    }).join('\n');
+  }
+
+
   function refsColumn() { // one line per AWB, in the order pasted (always every AWB, ignores the filter) - paste next to the AWB list
     return allRows().map(function (r) { return refsText(r, ' | '); }).join('\n');
   }
@@ -498,7 +515,7 @@
     ta.value = taValue;
     ta.addEventListener('input', function () { taValue = ta.value; persist(); });
     var btnTrack = h('button', { class: 'ntsd-b ntsd-p', type: 'button', onclick: trackAll }, 'Track all');
-    var btnCopy = h('button', { class: 'ntsd-b', type: 'button', onclick: function () { copyText(toTSV()); setProg('Table copied (TSV)' + (activeFilter ? ' - filtered: ' + filterName() : '')); } }, 'Copy table');
+    var btnCopy = h('button', { class: 'ntsd-b', type: 'button', title: 'Paste in Excel or Google Sheets with Ctrl+V: the phone stays 01064257955 as text (the sheet hides the leading apostrophe of the phone cells)', onclick: function () { copyText(toTSV()); setProg('Table copied - the phone is pasted as 01064257955' + (activeFilter ? ' - filtered: ' + filterName() : '')); } }, 'Copy table');
     var btnRefs = h('button', { class: 'ntsd-b', type: 'button', title: 'Copies only the reference_nr column, one line per AWB in the order you pasted them', onclick: function () { copyText(refsColumn()); setProg('reference_nr column copied (' + currentList.length + ' lines, same order as the AWB list)'); } }, 'Copy reference_nr');
     var btnClear = h('button', { class: 'ntsd-b', type: 'button', onclick: clearAll }, 'Clear');
     var prog = h('div', { class: 'ntsd-prog' });
