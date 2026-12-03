@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         noon TPL Status Detail - bulk AWB to reference_nr
 // @namespace    hussein.noon.tools
-// @version      1.2.0
-// @description  Paste many AWBs (or CR numbers) on the tpl_status_detail report and get the 3PL reference_nr of each one (plus carrier, status and last scan) in one table.
+// @version      1.3.0
+// @description  Paste many AWBs (or CR numbers) on the tpl_status_detail report and get the 3PL reference_nr of each one (plus client reference, customer phone with an Egyptian / not Egyptian check, carrier, status and last scan) in one table.
 // @author       husseinmahgoub5-netizen
 // @homepageURL  https://github.com/husseinmahgoub5-netizen/noon-tpl-status-detail
 // @updateURL    https://raw.githubusercontent.com/husseinmahgoub5-netizen/noon-tpl-status-detail/main/noon-tpl-status-detail.user.js
@@ -139,8 +139,9 @@
     finally { clearTimeout(to); }
   }
 
-  // CR number -> Client Reference(s): the same creq-leg search the header search runs (the report only accepts AWB / CIR reference / 3PL reference)
-  async function resolveCr(cr) {
+  // The Control header search: POST /control/search/creq-leg with {creq_nr: "CR..."} (CR number) or {client_ref: "..."} (client reference).
+  // One creq-leg response per input gives everything we read from creq-leg (client reference, customer phone).
+  async function creqSearch(body) {
     if (typeof origFetch !== 'function') return { error: 'fetch unavailable' };
     var headers = { 'accept': '*/*', 'content-type': 'application/json', 'x-locale': learned['x-locale'] || 'uae-en', 'x-platform': learned['x-platform'] || 'web' };
     var hub = currentHub() || learned['n-hub'];
@@ -148,32 +149,91 @@
     var ctl = typeof AbortController === 'function' ? new AbortController() : null;
     var to = setTimeout(function () { if (ctl) ctl.abort(); }, REQ_TIMEOUT_MS);
     try {
-      var res = await origFetch.call(window, CREQ_API, { method: 'POST', headers: headers, body: JSON.stringify({ creq_nr: cr }), credentials: 'same-origin', signal: ctl ? ctl.signal : undefined });
+      var res = await origFetch.call(window, CREQ_API, { method: 'POST', headers: headers, body: JSON.stringify(body), credentials: 'same-origin', signal: ctl ? ctl.signal : undefined });
       if (res.status === 429) return { rate: true };
       if (res.status === 401 || res.status === 403) return { auth: true, error: 'creq-leg HTTP ' + res.status };
       if (!res.ok) return { error: 'creq-leg HTTP ' + res.status };
-      var json = await res.json(), refs = [], list = (json && Array.isArray(json.rows)) ? json.rows : [];
-      list.forEach(function (x) {
-        [x && x.creq && x.creq.client_ref, x && x.creq_leg && x.creq_leg.client_ref].forEach(function (v) { v = str(v); if (v && refs.indexOf(v) < 0) refs.push(v); });
-      });
-      if (!list.length) return { refs: [], note: 'no result in creq-leg for this CR' };
-      if (!refs.length) return { refs: [], note: 'creq-leg returned no client reference for this CR' };
-      return { refs: refs };
+      var json = await res.json();
+      return { list: (json && Array.isArray(json.rows)) ? json.rows : [] };
     } catch (e) { return { error: e && e.name === 'AbortError' ? 'creq-leg timeout' : String((e && e.message) || e) }; }
     finally { clearTimeout(to); }
   }
-  async function lookup(awb) { // AWB / client reference: one request. CR number: resolve it first, then ask the report with the Client Reference
-    if (!CR_RE.test(awb)) return fetchOne(awb);
-    var rs = await resolveCr(awb);
-    if (!rs.refs) return rs;
-    if (!rs.refs.length) return { json: { rows: [] }, via: [], note: rs.note || 'no result in creq-leg for this CR' };
-    var rows = [];
-    for (var i = 0; i < Math.min(rs.refs.length, 3); i++) {
-      var r = await fetchOne(rs.refs[i]);
-      if (!r.json) return r; // rate limit / auth / error: the whole CR is retried
-      rows = rows.concat(Array.isArray(r.json.rows) ? r.json.rows : []);
+  function clientRefsFrom(list) {
+    var refs = [];
+    list.forEach(function (x) {
+      [x && x.creq && x.creq.client_ref, x && x.creq_leg && x.creq_leg.client_ref].forEach(function (v) { v = str(v); if (v && refs.indexOf(v) < 0) refs.push(v); });
+    });
+    return refs;
+  }
+  function phonesFrom(list) { // the customer's phone: addresses of a person (the client / warehouse address carries a short code such as 921)
+    var out = [];
+    list.forEach(function (x) {
+      var creq = (x && x.creq) || {}, leg = (x && x.creq_leg) || {};
+      [creq.addr_src, creq.addr_dst, leg.addr].forEach(function (a) {
+        if (!a || typeof a !== 'object') return;
+        if (a.customer_type && String(a.customer_type).toLowerCase() !== 'person') return;
+        var p = str(a.phone || a.customer_phone || a.giver_phone);
+        if (p && out.indexOf(p) < 0) out.push(p);
+      });
+    });
+    return out;
+  }
+
+  /* ---------------- phone check: Egyptian or not ---------------- */
+  var CC = { '966': 'SA', '971': 'AE', '965': 'KW', '974': 'QA', '973': 'BH', '968': 'OM', '962': 'JO', '961': 'LB', '970': 'PS', '964': 'IQ', '963': 'SY', '967': 'YE', '249': 'SD', '218': 'LY', '212': 'MA', '213': 'DZ', '216': 'TN', '251': 'ET', '254': 'KE', '234': 'NG', '880': 'BD', '977': 'NP', '98': 'IR', '93': 'AF', '90': 'TR', '91': 'IN', '92': 'PK', '94': 'LK', '86': 'CN', '81': 'JP', '82': 'KR', '63': 'PH', '61': 'AU', '49': 'DE', '44': 'UK', '39': 'IT', '34': 'ES', '33': 'FR', '27': 'ZA', '7': 'RU', '1': 'US/CA' };
+  var EG_MOBILE = /^1[0125]\d{8}$/, EG_LAND = /^[2-9]\d{7,8}$/;
+  function egyOk(nat, how) {
+    if (EG_MOBILE.test(nat)) return { kind: 'egy', label: 'Egyptian', title: 'Egyptian mobile number (' + how + ')' };
+    if (EG_LAND.test(nat)) return { kind: 'egy', label: 'Egyptian (landline)', title: 'Egyptian landline (' + how + ')' };
+    return null;
+  }
+  function foreignOf(d) {
+    for (var n = 3; n >= 1; n--) { var c = d.slice(0, n); if (CC[c]) return { kind: 'foreign', label: 'Not Egyptian (+' + c + ' ' + CC[c] + ')', title: 'Country code +' + c + ' (' + CC[c] + ')' }; }
+    return { kind: 'foreign', label: 'Not Egyptian (+' + d.slice(0, 3) + ')', title: 'Country code +' + d.slice(0, 3) };
+  }
+  function phoneInfo(raw) {
+    var s = String(raw == null ? '' : raw).replace(/[\u0660-\u0669]/g, function (c) { return String(c.charCodeAt(0) - 0x0660); }).replace(/[\u06f0-\u06f9]/g, function (c) { return String(c.charCodeAt(0) - 0x06f0); }).trim();
+    var intl = /^(\+|00)/.test(s), d = s.replace(/\D/g, '');
+    if (/^00/.test(s)) d = d.replace(/^00/, '');
+    var bad = { kind: 'unclear', label: 'Check format', title: 'Cannot tell the country from this number' };
+    if (!d) return bad;
+    if (intl) {
+      if (d.indexOf('20') === 0) return egyOk(d.slice(2), '+20') || { kind: 'unclear', label: 'Check format', title: '+20 number with an unexpected prefix or length' };
+      return foreignOf(d);
     }
-    return { json: { rows: rows }, via: rs.refs };
+    if (d.length === 12 && d.indexOf('20') === 0 && EG_MOBILE.test(d.slice(2))) return egyOk(d.slice(2), 'country code 20 without +');
+    if (d.charAt(0) === '0') return egyOk(d.slice(1), 'local format') || bad;
+    if (EG_MOBILE.test(d)) return { kind: 'egy', label: 'Egyptian', title: 'Egyptian mobile number (written without the leading 0)' };
+    if (d.length >= 11 && CC[d.slice(0, 3)]) return foreignOf(d);
+    return bad;
+  }
+  function phoneKinds(r) { return r.phones.map(function (p) { return phoneInfo(p).kind; }); }
+
+  async function lookup(awb) {
+    if (CR_RE.test(awb)) { // CR number: the creq-leg search gives the Client Reference (asked to the report) and the phone, in one response
+      var sr = await creqSearch({ creq_nr: awb });
+      if (!sr.list) return sr;
+      var refs = clientRefsFrom(sr.list), phones = phonesFrom(sr.list);
+      if (!sr.list.length) return { json: { rows: [] }, via: [], phones: [], note: 'no result in creq-leg for this CR' };
+      if (!refs.length) return { json: { rows: [] }, via: [], phones: phones, note: 'creq-leg returned no client reference for this CR' };
+      var rows = [];
+      for (var i = 0; i < Math.min(refs.length, 3); i++) {
+        var r0 = await fetchOne(refs[i]);
+        if (!r0.json) return r0; // rate limit / auth / error: the whole CR is retried
+        rows = rows.concat(Array.isArray(r0.json.rows) ? r0.json.rows : []);
+      }
+      return { json: { rows: rows }, via: refs, phones: phones };
+    }
+    var r = await fetchOne(awb); // AWB / client reference: the report, then ONE creq-leg search by client reference for the phone
+    if (!r.json) return r;
+    var crefs = [];
+    (Array.isArray(r.json.rows) ? r.json.rows : []).forEach(function (x) { var c = str(x && x.client_reference_nr); if (c && crefs.indexOf(c) < 0) crefs.push(c); });
+    var sr2 = await creqSearch({ client_ref: crefs[0] || awb });
+    if (sr2.rate) return { rate: true };
+    if (sr2.auth) return sr2;
+    if (sr2.list) { r.phones = phonesFrom(sr2.list); if (!r.phones.length) r.pnote = sr2.list.length ? 'no customer phone in creq-leg' : 'no result in creq-leg'; }
+    else { r.phones = []; r.pnote = 'phone lookup failed: ' + (sr2.error || ''); }
+    return r;
   }
 
   function summarize(json, awb) {
@@ -202,10 +262,15 @@
 
   /* ---------------- persistence ---------------- */
   var saveTimer = null;
+  function compactResults() { // customer phone numbers are NOT written to the browser storage
+    var o = {};
+    Object.keys(results).forEach(function (k) { var e = results[k], c = {}; for (var f in e) { if (f !== 'phones' && f !== 'pnote') c[f] = e[f]; } o[k] = c; });
+    return o;
+  }
   function persist() {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(function () {
-      try { localStorage.setItem(LS_KEY, JSON.stringify({ v: 1, text: taValue, results: results, savedAt: Date.now() })); }
+      try { localStorage.setItem(LS_KEY, JSON.stringify({ v: 1, text: taValue, results: compactResults(), savedAt: Date.now() })); }
       catch (e) { err('save failed', e); }
     }, 250);
   }
@@ -227,15 +292,20 @@
   function allRows() {
     return currentList.map(function (it) {
       var r = results[it.key];
-      var row = { key: it.key, awb: it.awb, state: 'unchecked', refs: [], via: [], cref: [], carrier: '', service: '', status: '', scan: '', loc: '', ts: 0, n: 0, err: '' };
+      var row = { key: it.key, awb: it.awb, state: 'unchecked', refs: [], via: [], cref: [], phones: [], pnote: '', carrier: '', service: '', status: '', scan: '', loc: '', ts: 0, n: 0, err: '' };
       if (pending[it.key]) { row.state = 'pending'; return row; }
       if (!r) return row;
-      row.state = r.state || 'error'; row.refs = r.refs || []; row.via = r.via || []; row.cref = (r.via && r.via.length) ? r.via : (r.cref || []); row.carrier = r.carrier || ''; row.service = r.service || '';
+      row.state = r.state || 'error'; row.refs = r.refs || []; row.via = r.via || []; row.cref = (r.via && r.via.length) ? r.via : (r.cref || []); row.phones = r.phones || []; row.pnote = r.pnote || ''; row.carrier = r.carrier || ''; row.service = r.service || '';
       row.status = r.status || ''; row.scan = r.scan || ''; row.loc = r.loc || ''; row.ts = r.ts || 0; row.n = r.n || 0; row.err = r.err || '';
       return row;
     });
   }
-  function rowVisible(r) { return !activeFilter || r.state === activeFilter; }
+  function rowVisible(r) {
+    if (!activeFilter) return true;
+    if (activeFilter === 'nonegy') return phoneKinds(r).indexOf('foreign') >= 0;
+    if (activeFilter === 'phoneunclear') return phoneKinds(r).indexOf('unclear') >= 0;
+    return r.state === activeFilter;
+  }
   function refsText(r, sep) { return r.refs.join(sep); }
 
   /* ---------------- UI ---------------- */
@@ -291,6 +361,10 @@
     '#ntsd-card .ntsd-ago{display:inline-block;margin-left:8px;padding:1px 9px;border-radius:999px;background:rgba(255,255,255,.85);color:#17406b;font-size:11px;font-weight:700;white-space:nowrap;vertical-align:1px;box-shadow:0 0 0 1px rgba(0,0,0,.07)}',
     '#ntsd-card .ntsd-re{border:0;background:transparent;cursor:pointer;font-size:15px;color:#3866df;padding:0 4px}',
     '#ntsd-card .ntsd-re:disabled{opacity:.4;cursor:default}',
+    '#ntsd-card .ntsd-pk{display:inline-block;margin-top:2px;padding:0 8px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap}',
+    '#ntsd-card .ntsd-pk-egy{background:#d6f5d6;color:#14532d}',
+    '#ntsd-card .ntsd-pk-foreign{background:#d93025;color:#fff}',
+    '#ntsd-card .ntsd-pk-unclear{background:#ffe9a8;color:#7a5600}',
     '#ntsd-card .ntsd-empty td{text-align:center;color:#7e859b;padding:14px}',
     '@media (max-width:640px){#ntsd-card{padding:10px}#ntsd-card .ntsd-c-hide{display:none}#ntsd-card .ntsd-t td,#ntsd-card .ntsd-t th{padding:5px 5px;font-size:12px}}'
   ].join('\n');
@@ -309,7 +383,7 @@
   }
   function setProg(t) { if (ui) ui.prog.textContent = t; }
 
-  function filterName() { return activeFilter ? (LABEL[activeFilter] || activeFilter) : ''; }
+  function filterName() { return activeFilter ? (activeFilter === 'nonegy' ? 'Not Egyptian phone' : activeFilter === 'phoneunclear' ? 'Phone unclear' : (LABEL[activeFilter] || activeFilter)) : ''; }
   function setFilter(key) { activeFilter = (key === activeFilter) ? null : key; render(); }
   function chip(label, key, n, style, title) {
     var on = key !== null && activeFilter === key;
@@ -340,8 +414,11 @@
       ui.counts.textContent = '';
       ui.counts.appendChild(chip('Total', null, rows.length, 'background:#eef0f7', 'Show all'));
       ORDER.forEach(function (s) { ui.counts.appendChild(chip(LABEL[s], s, counts[s], 'background:' + COLOR[s] + (s === 'multi' ? ';color:#a4160c' : ''))); });
+      var nonEgy = rows.filter(function (r) { return phoneKinds(r).indexOf('foreign') >= 0; }).length, unclearPh = rows.filter(function (r) { return phoneKinds(r).indexOf('unclear') >= 0; }).length;
+      ui.counts.appendChild(chip('Not Egyptian phone', 'nonegy', nonEgy, 'background:#ffd0cb;color:#a4160c', 'Customer phone is not an Egyptian number - click to filter'));
+      ui.counts.appendChild(chip('Phone unclear', 'phoneunclear', unclearPh, 'background:#fff4bf', 'Phone format could not be classified - click to filter'));
       ui.tbody.textContent = '';
-      if (!shown.length && rows.length) ui.tbody.appendChild(h('tr', { class: 'ntsd-empty' }, h('td', { colspan: '9' }, 'No rows match this filter')));
+      if (!shown.length && rows.length) ui.tbody.appendChild(h('tr', { class: 'ntsd-empty' }, h('td', { colspan: '10' }, 'No rows match this filter')));
       shown.forEach(function (r) {
         var bg = r.state === 'found' ? '' : (COLOR[r.state] ? 'background:' + COLOR[r.state] : '');
         var tr = h('tr', { style: bg });
@@ -363,6 +440,14 @@
           if (note) refCell.appendChild(h('div', { class: 'ntsd-sub' }, note));
         }
         tr.appendChild(refCell);
+        var phCell = h('td', { class: 'ntsd-ph' });
+        if (r.state === 'pending') phCell.appendChild(document.createTextNode('...'));
+        else if (r.phones.length) r.phones.forEach(function (pn) {
+          var info = phoneInfo(pn);
+          phCell.appendChild(h('div', null, h('span', { class: 'ntsd-copy', title: 'Click to copy', onclick: function () { copyText(pn); setProg('Copied phone number'); } }, pn), h('div', { class: 'ntsd-pk ntsd-pk-' + info.kind, title: info.title }, info.label)));
+        });
+        else { phCell.appendChild(document.createTextNode('-')); phCell.title = r.pnote || 'Phone numbers are not saved in the browser - press Track all to load them'; if (r.pnote) phCell.appendChild(h('div', { class: 'ntsd-sub' }, r.pnote)); }
+        tr.appendChild(phCell);
         tr.appendChild(h('td', { class: 'ntsd-c-hide' }, r.carrier || '-'));
         tr.appendChild(h('td', { class: 'ntsd-c-hide' }, r.service || '-'));
         tr.appendChild(h('td', null, r.status || '-'));
@@ -376,9 +461,9 @@
   }
 
   function toTSV() {
-    var lines = [['AWB', 'Client Reference', 'Reference nr', 'Carrier', 'Service type', 'Status', 'Last scan', 'Location', 'Last scan time', 'Ago', 'Rows', 'Result'].join('\t')];
+    var lines = [['AWB', 'Client Reference', 'Reference nr', 'Phone number', 'Phone check', 'Carrier', 'Service type', 'Status', 'Last scan', 'Location', 'Last scan time', 'Ago', 'Rows', 'Result'].join('\t')];
     allRows().filter(rowVisible).forEach(function (r) {
-      lines.push([r.awb, r.cref.join(' | '), refsText(r, ' | '), r.carrier, r.service, r.status, r.scan, r.loc, r.ts ? fmtLocal(r.ts) : '', r.ts ? ago(r.ts) : '', r.n || '', LABEL[r.state] || r.state]
+      lines.push([r.awb, r.cref.join(' | '), refsText(r, ' | '), r.phones.join(' | '), r.phones.map(function (pn) { return phoneInfo(pn).label; }).join(' | '), r.carrier, r.service, r.status, r.scan, r.loc, r.ts ? fmtLocal(r.ts) : '', r.ts ? ago(r.ts) : '', r.n || '', LABEL[r.state] || r.state]
         .map(function (x) { return String(x == null ? '' : x).replace(/[\t\r\n]+/g, ' '); }).join('\t'));
     });
     return lines.join('\n');
@@ -411,7 +496,7 @@
     var counts = h('div', { class: 'ntsd-counts' });
     var tbody = h('tbody');
     var table = h('table', { class: 'ntsd-t' },
-      h('thead', null, h('tr', null, h('th', null, 'AWB'), h('th', null, 'Client Reference'), h('th', null, 'Reference nr'), h('th', { class: 'ntsd-c-hide' }, 'Carrier'), h('th', { class: 'ntsd-c-hide' }, 'Service type'), h('th', null, 'Status'), h('th', null, 'Last scan'), h('th', { class: 'ntsd-c-hide' }, 'Last event'), h('th', null, ''))),
+      h('thead', null, h('tr', null, h('th', null, 'AWB'), h('th', null, 'Client Reference'), h('th', null, 'Reference nr'), h('th', null, 'Phone number'), h('th', { class: 'ntsd-c-hide' }, 'Carrier'), h('th', { class: 'ntsd-c-hide' }, 'Service type'), h('th', null, 'Status'), h('th', null, 'Last scan'), h('th', { class: 'ntsd-c-hide' }, 'Last event'), h('th', null, ''))),
       tbody);
     var chev = h('span', { class: 'ntsd-chev' }, '\u25b8');
     var sum = h('span', { class: 'ntsd-sum' });
@@ -461,7 +546,7 @@
         hits = 0;
         if (r.auth) { stop = true; out.auth = true; }
         if (r.json) {
-          try { results[k] = summarize(r.json, awb); if (r.via && r.via.length) results[k].via = r.via; if (r.note) results[k].err = r.note; }
+          try { results[k] = summarize(r.json, awb); if (r.via && r.via.length) results[k].via = r.via; if (r.note) results[k].err = r.note; results[k].phones = r.phones || []; if (r.pnote) results[k].pnote = r.pnote; }
           catch (e) { out.errs++; err(e); results[k] = { awb: awb, state: 'error', err: 'unexpected response', refs: [], at: Date.now() }; }
         } else if (r.error && !r.auth && (tries[k] = (tries[k] || 0) + 1) < 2) {
           q.push(k); // one retry for a transient failure (timeout / network)
