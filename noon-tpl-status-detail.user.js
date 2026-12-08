@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         noon TPL Status Detail - bulk AWB to reference_nr
 // @namespace    hussein.noon.tools
-// @version      2.0.0
-// @description  Paste many AWBs (or CR numbers) on the tpl_status_detail report and get the 3PL reference_nr of each one (plus client reference, customer phone with an Egyptian / not Egyptian check, carrier, status and last scan) in one table. Fast: a whole batch of AWBs per report request and the phones fetched in parallel.
+// @version      1.5.0
+// @description  Paste many AWBs (or CR numbers) on the tpl_status_detail report and get the 3PL reference_nr of each one (plus client reference, customer phone with an Egyptian / not Egyptian check, carrier, status and last scan) in one table.
 // @author       husseinmahgoub5-netizen
 // @homepageURL  https://github.com/husseinmahgoub5-netizen/noon-tpl-status-detail
 // @updateURL    https://raw.githubusercontent.com/husseinmahgoub5-netizen/noon-tpl-status-detail/main/noon-tpl-status-detail.user.js
@@ -20,22 +20,17 @@
   var PAGE_CODE = 'tpl_status_detail';
   var CARD_ID = 'ntsd-card';
   var STYLE_ID = 'ntsd-style';
-  var LS_KEY = 'noonTplTracker.v2';     // what this version saves
-  var LS_KEY_V1 = 'noonTplTracker.v1';  // a 1.x save, read once so nothing is lost
+  var LS_KEY = 'noonTplTracker.v1';
   var OPEN_KEY = 'noonTplTracker.open';
-  var API = '/_svc/express-api-v1/control/report/tpl_status_detail'; // the endpoint the report page itself calls: GET ?noon_reference=<awb> or ?noon_reference=<awb>,<awb>,...
-  var CREQ_API = '/_svc/express-api-v1/control/search/creq-leg';     // the Control header search: POST {creq_nr} for a CR number, POST {client_ref} for the customer phone
-  var CR_RE = /^CR\d{2}N\d{2}M\d+$/i;                               // CR02N02M10266366565: not accepted by the TPL report, it needs the Client Reference (RPK-...)
-
-  /* ---- speed knobs ---- */
+  var API = '/_svc/express-api-v1/control/report/tpl_status_detail'; // same endpoint the report page itself calls (GET ?noon_reference=<awb>)
+  var CREQ_API = '/_svc/express-api-v1/control/search/creq-leg';     // same search the Control header search uses for a CR number (POST {creq_nr}); gives the CR's Client Reference
+  var CR_RE = /^CR\d{2}N\d{2}M\d+$/i;                                 // CR02N02M10266366565: not accepted by the TPL report, needs the Client Reference (RPK-...)
+  var CONC_START = 8, CONC_MIN = 2, CONC_MAX = 20; // adaptive concurrency: halves on 429, creeps back up on success
+  var CONC_UP = 4;                                 // successes needed before one more slot is added
   var MAX_AWBS = 5000;
   var REQ_TIMEOUT_MS = 15000;
-  var BATCH_START = 10, BATCH_MIN = 2, BATCH_MAX = 30; // AWBs per report request: doubles while batches come back fast, halves when they get slow
-  var BATCH_CONC = 3;                                 // report requests in flight (each one carries a whole batch)
-  var SINGLE_CONC = 8;                                // report requests in flight when the report refuses a list (one AWB each)
-  var LEG_START = 8, LEG_MIN = 2, LEG_MAX = 16;       // creq-leg requests in flight (CR numbers + phones), adaptive
-  var PHONE_CACHE_MS = 10 * 60 * 1000;                // a client reference's phone is asked once and reused for 10 minutes
-  var SAVE_EVERY_BATCHES = 12;                        // partial results are saved while a long run is going on
+  var BATCH_SIZE = 20;      // refs asked in one report request (only when the report proved it accepts a list)
+  var HUB_TTL_MS = 2000;    // how long the facility read from the page header is reused
 
   function log() { try { console.log.apply(console, [TAG].concat([].slice.call(arguments))); } catch (e) {} }
   function err() { try { console.error.apply(console, [TAG].concat([].slice.call(arguments))); } catch (e) {} }
@@ -86,22 +81,18 @@
   }
 
   /* ---------------- state ---------------- */
-  var results = {};         // key -> compact result
-  var currentList = [];     // [{key, awb}] in the order pasted
-  var displayMap = {};      // key -> the text the user pasted (O(1) instead of a scan of the whole list per AWB)
-  var pending = {};         // key -> the report lookup is still running
-  var phonePending = {};    // key -> only the phone is still running
+  var results = {};       // key -> compact result
+  var currentList = [];   // [{key, awb}] in the order pasted
+  var byKey = Object.create(null); // key -> awb (O(1) display lookup instead of scanning currentList for every AWB)
   var taValue = '';
-  var activeFilter = null;  // null | 'found' | 'multi' | 'noref' | 'notfound' | 'error' | 'nonegy' | 'phoneunclear'
+  var activeFilter = null; // null | 'found' | 'multi' | 'noref' | 'notfound' | 'error'
   var running = false;
+  var pending = {};
   var card = null, ui = null;
   var origFetch = null;
-  var learned = {};         // x-facility / n-hub / x-locale / x-platform copied from the page's own requests
+  var learned = {};       // x-facility / n-hub / x-locale / x-platform copied from the page's own requests
   var HDRS = { 'x-facility': 1, 'n-hub': 1, 'x-locale': 1, 'x-platform': 1 };
-  var learn = { mode: null, idField: null }; // 'comma' | 'multi' | 'single' | null: how the report answers a list of AWBs, and the row field that carries the AWB
-  var phoneCache = {};      // client_ref (lower case) -> {phones, note, at} - customer phones are never written to the browser storage
-  var EMPTY = [];
-  var rowEls = {}, rowSigs = {}; // drawn rows, reused so a tick only rebuilds the rows that changed
+  var ctx = null;         // per-run bookkeeping: uniq keys, batch chunks, prefetched rows, phone memo
 
   /* ---------------- learn the x-facility header the page itself sends ---------------- */
   function learnOne(k, v) { k = String(k).toLowerCase(); if (HDRS[k] && v != null && v !== '') learned[k] = String(v); }
@@ -128,43 +119,142 @@
     };
   } catch (e) { err('hook failed', e); }
 
+  var hubCache = { v: '', t: 0 };
   function currentHub() { // the facility picked in the page header, e.g. CAI-G5
+    var t = Date.now();
+    if (t - hubCache.t < HUB_TTL_MS) return hubCache.v; // read once instead of on every single request
+    var v = '';
     var c = document.querySelectorAll('[role="combobox"]');
-    for (var i = 0; i < c.length; i++) { var t = (c[i].textContent || '').trim(); if (/^[A-Z]{2,4}-[A-Z0-9]+$/.test(t)) return t; }
-    return '';
+    for (var i = 0; i < c.length; i++) { var x = (c[i].textContent || '').trim(); if (/^[A-Z]{2,4}-[A-Z0-9]+$/.test(x)) { v = x; break; } }
+    hubCache = { v: v, t: t };
+    return v;
   }
 
-  /* ---------------- talking to the report ---------------- */
-  function rowsOf(json) {
-    if (!json) return EMPTY;
-    if (Array.isArray(json.rows)) return json.rows;
-    if (Array.isArray(json)) return json;
-    return EMPTY;
-  }
-  function reportUrl(refs, mode) {
-    var parts = [], i;
-    if (mode === 'multi') { // one parameter per AWB
-      for (i = 0; i < refs.length; i++) parts.push('noon_reference=' + encodeURIComponent(refs[i]));
-      return API + '?' + parts.join('&');
-    }
-    for (i = 0; i < refs.length; i++) parts.push(encodeURIComponent(refs[i]));
-    return API + '?noon_reference=' + parts.join(','); // one request for a whole list (the same trick the CIR report's job_refs box uses)
-  }
-  async function fetchReport(refs, mode) {
-    if (typeof origFetch !== 'function') return { error: 'fetch unavailable' };
+  /* ---------------- one lookup ---------------- */
+  function reportHeaders() {
     var headers = { 'accept': '*/*', 'content-type': 'application/json' };
     var fac = currentHub() || learned['x-facility'];
     if (fac) headers['x-facility'] = fac;
+    return headers;
+  }
+  async function fetchOne(awb) {
+    if (typeof origFetch !== 'function') return { error: 'fetch unavailable' };
     var ctl = typeof AbortController === 'function' ? new AbortController() : null;
     var to = setTimeout(function () { if (ctl) ctl.abort(); }, REQ_TIMEOUT_MS);
     try {
-      var res = await origFetch.call(window, reportUrl(refs, mode), { method: 'GET', headers: headers, credentials: 'same-origin', priority: 'high', signal: ctl ? ctl.signal : undefined });
+      var res = await origFetch.call(window, API + '?noon_reference=' + encodeURIComponent(awb), { method: 'GET', headers: reportHeaders(), credentials: 'same-origin', priority: 'high', signal: ctl ? ctl.signal : undefined });
       if (res.status === 429) return { rate: true };
       if (res.status === 401 || res.status === 403) return { auth: true, error: 'HTTP ' + res.status };
       if (!res.ok) return { error: 'HTTP ' + res.status };
       return { json: await res.json() };
     } catch (e) { return { error: e && e.name === 'AbortError' ? 'timeout' : String((e && e.message) || e) }; }
     finally { clearTimeout(to); }
+  }
+
+  /* ---------------- several refs in one report request (same endpoint, list form) ---------------- */
+  var batch = { checked: false, field: null, style: null }; // field = row property carrying the AWB, style = 'repeat' | 'comma'
+  function rowsOf(json) { return json && Array.isArray(json.rows) ? json.rows : (Array.isArray(json) ? json : []); }
+  function reportUrl(refs, style) {
+    if (style === 'comma') return API + '?noon_reference=' + encodeURIComponent(refs.join(','));
+    return API + '?' + refs.map(function (r) { return 'noon_reference=' + encodeURIComponent(r); }).join('&');
+  }
+  async function fetchMany(refs, style) {
+    if (typeof origFetch !== 'function') return { error: 'fetch unavailable' };
+    var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    var to = setTimeout(function () { if (ctl) ctl.abort(); }, REQ_TIMEOUT_MS);
+    try {
+      var res = await origFetch.call(window, reportUrl(refs, style), { method: 'GET', headers: reportHeaders(), credentials: 'same-origin', priority: 'high', signal: ctl ? ctl.signal : undefined });
+      if (res.status === 429) return { rate: true };
+      if (res.status === 401 || res.status === 403) return { auth: true, error: 'HTTP ' + res.status };
+      if (!res.ok) return { error: 'HTTP ' + res.status };
+      return { json: await res.json() };
+    } catch (e) { return { error: e && e.name === 'AbortError' ? 'timeout' : String((e && e.message) || e) }; }
+    finally { clearTimeout(to); }
+  }
+  function groupRows(json, field) { // key -> rows, using the row property that names the AWB; null when a row cannot be attributed
+    var rows = rowsOf(json), map = {};
+    for (var i = 0; i < rows.length; i++) {
+      var v = str(rows[i] && rows[i][field]);
+      if (!v) return null;
+      var k = v.toLowerCase();
+      (map[k] || (map[k] = [])).push(rows[i]);
+    }
+    return map;
+  }
+  function rowSig(x) {
+    var o = {}, ks = Object.keys(x || {}).sort();
+    for (var i = 0; i < ks.length; i++) { var v = x[ks[i]]; o[ks[i]] = (v && typeof v === 'object') ? JSON.stringify(v) : v; }
+    return JSON.stringify(o);
+  }
+  function sameRows(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    var sa = a.map(rowSig).sort(), sb = b.map(rowSig).sort();
+    for (var i = 0; i < sa.length; i++) if (sa[i] !== sb[i]) return false;
+    return true;
+  }
+  function attributionFields(rowsA, a, rowsB, b) {
+    var out = [], first = rowsA[0] || {};
+    Object.keys(first).forEach(function (f) {
+      var okA = rowsA.every(function (x) { return str(x && x[f]).toLowerCase() === a.toLowerCase(); });
+      if (!okA) return;
+      var okB = rowsB.every(function (x) { return str(x && x[f]).toLowerCase() === b.toLowerCase(); });
+      if (okB) out.push(f);
+    });
+    out.sort(function (x, y) { return (/noon_reference/i.test(y) ? 1 : 0) - (/noon_reference/i.test(x) ? 1 : 0); });
+    return out;
+  }
+  // One-off check that the report answers several refs at once and that every row can be traced back to its AWB.
+  // Only a verified batch is used; anything else keeps the exact single request behaviour.
+  async function probeBatch(uniq) {
+    var ka = uniq[0], kb = uniq[1];
+    var ra = await fetchOne(displayOf(ka)), rb = await fetchOne(displayOf(kb));
+    if (ctx) { ctx.prefetched[ka] = ra; ctx.prefetched[kb] = rb; }
+    if (!ra.json || !rb.json) return;                    // rate / auth / error: decide on a later run
+    var rowsA = rowsOf(ra.json), rowsB = rowsOf(rb.json);
+    if (!rowsA.length || !rowsB.length) return;          // nothing to compare: decide on a later run
+    var fields = attributionFields(rowsA, displayOf(ka), rowsB, displayOf(kb));
+    if (!fields.length) { batch.checked = true; return; }
+    var styles = ['repeat', 'comma'];
+    for (var fi = 0; fi < fields.length && fi < 3; fi++) {
+      for (var si = 0; si < styles.length; si++) {
+        var pr = await fetchMany([displayOf(ka), displayOf(kb)], styles[si]);
+        if (!pr.json) { if (pr.auth || pr.rate) return; continue; }
+        var map = groupRows(pr.json, fields[fi]);
+        if (!map) continue;
+        if (sameRows(map[ka], rowsA) && sameRows(map[kb], rowsB)) { // same rows, in one request: safe to batch
+          batch.field = fields[fi]; batch.style = styles[si]; batch.checked = true;
+          log('report accepts a list (' + styles[si] + ' on ' + fields[fi] + ')');
+          return;
+        }
+      }
+    }
+    batch.checked = true; // asked, does not accept a list: single requests from now on
+  }
+  function chunkPromise(ci) {
+    if (ctx.chunks[ci]) return ctx.chunks[ci];
+    var from = ci * BATCH_SIZE, refs = [];
+    for (var i = from; i < Math.min(from + BATCH_SIZE, ctx.uniq.length); i++) refs.push(displayOf(ctx.uniq[i]));
+    var p = fetchMany(refs, batch.style).then(function (r) {
+      if (r.json) {
+        var map = groupRows(r.json, batch.field);
+        return map ? { map: map } : { error: 'unattributable batch response' };
+      }
+      return r;
+    });
+    ctx.chunks[ci] = p;
+    return p;
+  }
+  async function rowsFor(awb, key, idx) {
+    if (ctx && ctx.prefetched && ctx.prefetched[key]) { var pre = ctx.prefetched[key]; delete ctx.prefetched[key]; return pre; }
+    if (!batch.field || idx == null) return fetchOne(awb);
+    var res = await chunkPromise(Math.floor(idx / BATCH_SIZE));
+    if (res.map) {
+      var rows = res.map[key];
+      if (rows) return { json: { rows: rows } };
+      return fetchOne(awb);            // not in the batch answer: ask for it alone (never assume "not found")
+    }
+    if (res.rate || res.auth) batch.field = null; // the list form is unusable right now: single requests again
+    return fetchOne(awb);
   }
 
   // The Control header search: POST /control/search/creq-leg with {creq_nr: "CR..."} (CR number) or {client_ref: "..."} (client reference).
@@ -177,7 +267,7 @@
     var ctl = typeof AbortController === 'function' ? new AbortController() : null;
     var to = setTimeout(function () { if (ctl) ctl.abort(); }, REQ_TIMEOUT_MS);
     try {
-      var res = await origFetch.call(window, CREQ_API, { method: 'POST', headers: headers, body: JSON.stringify(body), credentials: 'same-origin', signal: ctl ? ctl.signal : undefined });
+      var res = await origFetch.call(window, CREQ_API, { method: 'POST', headers: headers, body: JSON.stringify(body), credentials: 'same-origin', priority: 'high', signal: ctl ? ctl.signal : undefined });
       if (res.status === 429) return { rate: true };
       if (res.status === 401 || res.status === 403) return { auth: true, error: 'creq-leg HTTP ' + res.status };
       if (!res.ok) return { error: 'creq-leg HTTP ' + res.status };
@@ -219,21 +309,28 @@
     for (var n = 3; n >= 1; n--) { var c = d.slice(0, n); if (CC[c]) return { kind: 'foreign', label: 'Not Egyptian (+' + c + ' ' + CC[c] + ')', title: 'Country code +' + c + ' (' + CC[c] + ')' }; }
     return { kind: 'foreign', label: 'Not Egyptian (+' + d.slice(0, 3) + ')', title: 'Country code +' + d.slice(0, 3) };
   }
+  var phoneCache = Object.create(null); // the same numbers are classified again on every render
   function phoneInfo(raw) {
     var s = String(raw == null ? '' : raw).replace(/[\u0660-\u0669]/g, function (c) { return String(c.charCodeAt(0) - 0x0660); }).replace(/[\u06f0-\u06f9]/g, function (c) { return String(c.charCodeAt(0) - 0x06f0); }).trim();
+    var cached = phoneCache[s];
+    if (cached) return cached;
     var intl = /^(\+|00)/.test(s), d = s.replace(/\D/g, '');
     if (/^00/.test(s)) d = d.replace(/^00/, '');
     var bad = { kind: 'unclear', label: 'Check format', title: 'Cannot tell the country from this number' };
-    if (!d) return bad;
-    if (intl) {
-      if (d.indexOf('20') === 0) return egyOk(d.slice(2), '+20') || { kind: 'unclear', label: 'Check format', title: '+20 number with an unexpected prefix or length' };
-      return foreignOf(d);
+    var out;
+    if (!d) out = bad;
+    else if (intl) {
+      if (d.indexOf('20') === 0) out = egyOk(d.slice(2), '+20') || { kind: 'unclear', label: 'Check format', title: '+20 number with an unexpected prefix or length' };
+      else out = foreignOf(d);
     }
-    if (d.length === 12 && d.indexOf('20') === 0 && EG_MOBILE.test(d.slice(2))) return egyOk(d.slice(2), 'country code 20 without +');
-    if (d.charAt(0) === '0') return egyOk(d.slice(1), 'local format') || bad;
-    if (EG_MOBILE.test(d)) return { kind: 'egy', label: 'Egyptian', title: 'Egyptian mobile number (written without the leading 0)' };
-    if (d.length >= 11 && CC[d.slice(0, 3)]) return foreignOf(d);
-    return bad;
+    else if (d.length === 12 && d.indexOf('20') === 0 && EG_MOBILE.test(d.slice(2))) out = egyOk(d.slice(2), 'country code 20 without +');
+    else if (d.charAt(0) === '0') out = egyOk(d.slice(1), 'local format') || bad;
+    else if (EG_MOBILE.test(d)) out = { kind: 'egy', label: 'Egyptian', title: 'Egyptian mobile number (written without the leading 0)' };
+    else if (d.length >= 11 && CC[d.slice(0, 3)]) out = foreignOf(d);
+    else out = bad;
+    if (Object.keys(phoneCache).length > 5000) phoneCache = Object.create(null);
+    phoneCache[s] = out;
+    return out;
   }
   function phoneKinds(r) { return r.phones.map(function (p) { return phoneInfo(p).kind; }); }
   function phoneDisplay(raw) { // the tracker table shows Egyptian numbers as +20-10-64257955
@@ -256,62 +353,56 @@
     return d.length > 2 ? '0' + d : s;
   }
 
-  /* ---------------- one batched answer -> one row per AWB ---------------- */
-  var ID_HINT = ['noon_reference', 'noon_ref', 'awb', 'waybill', 'tracking_nr', 'tracking_number', 'shipment_nr', 'task_ref', 'client_reference_nr'];
-  function idFieldOf(rows, set) { // the row field that repeats the value we asked for (the AWB, or the client reference)
-    var counts = {}, i, f;
-    for (i = 0; i < rows.length; i++) {
-      var row = rows[i];
-      if (!row || typeof row !== 'object') continue;
-      for (f in row) {
-        var v = row[f];
-        if (typeof v !== 'string' || v.length < 4) continue;
-        if (set[v.trim().toLowerCase()]) counts[f] = (counts[f] || 0) + 1;
+  async function lookup(awb, key, idx) {
+    if (CR_RE.test(awb)) { // CR number: the creq-leg search gives the Client Reference (asked to the report) and the phone, in one response
+      var sr = await creqSearch({ creq_nr: awb });
+      if (!sr.list) return sr;
+      var refs = clientRefsFrom(sr.list), phones = phonesFrom(sr.list);
+      if (!sr.list.length) return { json: { rows: [] }, via: [], phones: [], note: 'no result in creq-leg for this CR' };
+      if (!refs.length) return { json: { rows: [] }, via: [], phones: phones, note: 'creq-leg returned no client reference for this CR' };
+      var use = refs.slice(0, 3);
+      var got = await Promise.all(use.map(function (ref) { return fetchOne(ref); })); // one round trip instead of three, same order
+      var rows = [];
+      for (var i = 0; i < got.length; i++) {
+        if (!got[i].json) return got[i]; // rate limit / auth / error: the whole CR is retried
+        rows = rows.concat(Array.isArray(got[i].json.rows) ? got[i].json.rows : []);
       }
+      return { json: { rows: rows }, via: refs, phones: phones };
     }
-    var best = null, bestN = 0, bestRank = ID_HINT.length + 1;
-    for (f in counts) {
-      var n = counts[f], rank = ID_HINT.indexOf(f);
-      if (rank < 0) rank = ID_HINT.length;
-      if (n > bestN || (n === bestN && rank < bestRank)) { best = f; bestN = n; bestRank = rank; }
-    }
-    if (best) learn.idField = best;
-    return best;
-  }
-  function splitRows(rows, set) { // group one batched answer by the AWB it belongs to
-    var field = idFieldOf(rows, set) || learn.idField, byRef = {}, mapped = 0;
-    if (field && rows.length) {
-      for (var i = 0; i < rows.length; i++) {
-        var v = rows[i] && rows[i][field];
-        if (v == null) continue;
-        var k = String(v).trim().toLowerCase();
-        if (!set[k]) continue;
-        if (!byRef[k]) { byRef[k] = []; mapped++; }
-        byRef[k].push(rows[i]);
-      }
-    }
-    return { byRef: byRef, mapped: mapped, field: field };
+    var r = await rowsFor(awb, key, idx); // AWB / client reference: the report (one request for the whole batch when supported), then ONE creq-leg search for the phone
+    if (!r.json) return r;
+    var crefs = [];
+    rowsOf(r.json).forEach(function (x) { var c = str(x && x.client_reference_nr); if (c && crefs.indexOf(c) < 0) crefs.push(c); });
+    var ident = crefs[0] || awb;
+    var memoKey = 'ref:' + String(ident).toLowerCase();
+    var memo = ctx && ctx.legMemo[memoKey]; // several AWBs of one order share the client reference: ask creq-leg once
+    if (memo) { r.phones = memo.phones.slice(); r.pnote = memo.pnote; return r; }
+    var sr2 = await creqSearch({ client_ref: ident });
+    if (sr2.rate) return { rate: true };
+    if (sr2.auth) return sr2;
+    if (sr2.list) { r.phones = phonesFrom(sr2.list); if (!r.phones.length) r.pnote = sr2.list.length ? 'no customer phone in creq-leg' : 'no result in creq-leg'; }
+    else { r.phones = []; r.pnote = 'phone lookup failed: ' + (sr2.error || ''); }
+    if (ctx && sr2.list) ctx.legMemo[memoKey] = { phones: r.phones.slice(), pnote: r.pnote || '' };
+    return r;
   }
 
-  function summarize(rows, awb) {
-    rows = rows || EMPTY;
+  function summarize(json, awb) {
+    var rows = json && Array.isArray(json.rows) ? json.rows : (Array.isArray(json) ? json : []);
     var r = { awb: awb, at: Date.now(), n: rows.length, refs: [], cref: [], carrier: '', service: '', status: '', scan: '', loc: '', ts: 0, state: 'notfound' };
     if (!rows.length) return r;
     var latest = null, latestTs = -1;
-    for (var i = 0; i < rows.length; i++) {
-      var x = rows[i] || {};
+    rows.forEach(function (x) {
       var ref = str(x.reference_nr);
       if (ref && r.refs.indexOf(ref) < 0) r.refs.push(ref);
       var cref = str(x.client_reference_nr);
       if (cref && r.cref.indexOf(cref) < 0) r.cref.push(cref);
       var ts = parseUtc(x.event_timestamp) || parseLocal(x.scanTime);
       if (ts > latestTs) { latestTs = ts; latest = x; }
-    }
-    var first = rows[0] || {};
-    latest = latest || first;
-    r.carrier = str(latest.carrier || first.carrier);
-    r.service = str(latest.service_type || first.service_type);
-    r.status = str(latest.status || first.status);
+    });
+    latest = latest || rows[0];
+    r.carrier = str(latest.carrier || rows[0].carrier);
+    r.service = str(latest.service_type || rows[0].service_type);
+    r.status = str(latest.status || rows[0].status);
     r.scan = str(latest.scanType || latest.carrier_status);
     r.loc = str(latest.scanNetworkName);
     r.ts = latestTs > 0 ? latestTs : 0;
@@ -329,24 +420,20 @@
   function persist() {
     clearTimeout(saveTimer);
     saveTimer = setTimeout(function () {
-      try {
-        localStorage.setItem(LS_KEY, JSON.stringify({ v: 2, text: taValue, results: compactResults(), learn: { mode: learn.mode === 'single' ? null : learn.mode, idField: learn.idField }, savedAt: Date.now() }));
-      } catch (e) { err('save failed', e); }
+      try { localStorage.setItem(LS_KEY, JSON.stringify({ v: 1, text: taValue, results: compactResults(), savedAt: Date.now() })); }
+      catch (e) { err('save failed', e); }
     }, 250);
+  }
+  function rebuildIndex() {
+    byKey = Object.create(null);
+    for (var i = 0; i < currentList.length; i++) { var k = currentList[i].key; if (byKey[k] == null) byKey[k] = currentList[i].awb; }
   }
   function restore() {
     try {
-      var o = null, raw2 = localStorage.getItem(LS_KEY);
-      if (raw2) o = JSON.parse(raw2);
-      if (o && o.v === 2) {
-        taValue = o.text || '';
-        results = o.results || {};
-        if (o.learn) { learn.mode = o.learn.mode || null; learn.idField = o.learn.idField || null; }
-      } else {
-        var raw1 = localStorage.getItem(LS_KEY_V1); // a save made by 1.x
-        if (raw1) { var o1 = JSON.parse(raw1); if (o1 && o1.v === 1) { taValue = o1.text || ''; results = o1.results || {}; } }
-      }
-      setList(parseAwbs(taValue));
+      var raw = localStorage.getItem(LS_KEY);
+      if (!raw) return;
+      var o = JSON.parse(raw);
+      if (o && o.v === 1) { taValue = o.text || ''; results = o.results || {}; currentList = parseAwbs(taValue); rebuildIndex(); }
     } catch (e) { err('restore failed', e); }
   }
   function readOpen() { try { return localStorage.getItem(OPEN_KEY) === '1'; } catch (e) { return false; } }
@@ -356,50 +443,21 @@
   var COLOR = { found: '#d6f5d6', multi: '#ffd0cb', noref: '#fff4bf', notfound: '#eceef2', error: '#ffdbe5' };
   var ORDER = ['found', 'multi', 'noref', 'notfound', 'error'];
 
-  function displayOf(key) { var v = displayMap[key]; return v == null ? key : v; }
-  function setList(list) {
-    currentList = list; displayMap = {}; rowEls = {}; rowSigs = {};
-    for (var i = 0; i < list.length; i++) { if (displayMap[list[i].key] == null) displayMap[list[i].key] = list[i].awb; }
-  }
-  var kindCache = {}, kindN = 0;
-  function phoneInfoCached(p) {
-    var k = String(p), c = kindCache[k];
-    if (!c) { c = kindCache[k] = phoneInfo(k); if (++kindN > 5000) { kindCache = {}; kindN = 0; } }
-    return c;
-  }
-  function kindsOf(phones) {
-    if (!phones || !phones.length) return EMPTY;
-    var out = [];
-    for (var i = 0; i < phones.length; i++) out.push(phoneInfoCached(phones[i]).kind);
-    return out;
-  }
   function allRows() {
-    var out = [], i, it, r, row;
-    for (i = 0; i < currentList.length; i++) {
-      it = currentList[i]; r = results[it.key];
-      row = { idx: i, key: it.key, awb: it.awb, state: 'unchecked', refs: EMPTY, via: EMPTY, cref: EMPTY, phones: EMPTY, pnote: '', carrier: '', service: '', status: '', scan: '', loc: '', ts: 0, n: 0, err: '', kinds: EMPTY, phonePending: false };
-      if (pending[it.key]) row.state = 'pending';
-      else if (r) {
-        row.state = r.state || 'error';
-        row.refs = r.refs || EMPTY;
-        row.via = r.via || EMPTY;
-        row.cref = (r.via && r.via.length) ? r.via : (r.cref || EMPTY);
-        row.phones = r.phones || EMPTY;
-        row.pnote = r.pnote || '';
-        row.carrier = r.carrier || ''; row.service = r.service || '';
-        row.status = r.status || ''; row.scan = r.scan || ''; row.loc = r.loc || '';
-        row.ts = r.ts || 0; row.n = r.n || 0; row.err = r.err || '';
-        row.kinds = kindsOf(row.phones);
-      }
-      row.phonePending = !pending[it.key] && !!phonePending[it.key];
-      out.push(row);
-    }
-    return out;
+    return currentList.map(function (it) {
+      var r = results[it.key];
+      var row = { key: it.key, awb: it.awb, state: 'unchecked', refs: [], via: [], cref: [], phones: [], pnote: '', carrier: '', service: '', status: '', scan: '', loc: '', ts: 0, n: 0, err: '' };
+      if (pending[it.key]) { row.state = 'pending'; return row; }
+      if (!r) return row;
+      row.state = r.state || 'error'; row.refs = r.refs || []; row.via = r.via || []; row.cref = (r.via && r.via.length) ? r.via : (r.cref || []); row.phones = r.phones || []; row.pnote = r.pnote || ''; row.carrier = r.carrier || ''; row.service = r.service || '';
+      row.status = r.status || ''; row.scan = r.scan || ''; row.loc = r.loc || ''; row.ts = r.ts || 0; row.n = r.n || 0; row.err = r.err || '';
+      return row;
+    });
   }
   function rowVisible(r) {
     if (!activeFilter) return true;
-    if (activeFilter === 'nonegy') return r.kinds.indexOf('foreign') >= 0;
-    if (activeFilter === 'phoneunclear') return r.kinds.indexOf('unclear') >= 0;
+    if (activeFilter === 'nonegy') return phoneKinds(r).indexOf('foreign') >= 0;
+    if (activeFilter === 'phoneunclear') return phoneKinds(r).indexOf('unclear') >= 0;
     return r.state === activeFilter;
   }
   function refsText(r, sep) { return r.refs.join(sep); }
@@ -491,105 +549,71 @@
       onkeydown: function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); if (ok) setFilter(key); } }
     }, label + ' ' + n);
   }
+
   var renderTimer = null;
-  function scheduleRender() { // drawing is incremental now, so the table can follow a run closely
+  function scheduleRender() {
     if (renderTimer) return;
-    var delay = currentList.length > 800 ? 150 : 60;
+    // while a big list is being looked up the table is redrawn less often: the requests, not the DOM, set the pace
+    var delay = currentList.length > 900 ? 1000 : currentList.length > 300 ? 400 : 80;
     renderTimer = setTimeout(function () { renderTimer = null; render(); }, delay);
   }
 
-  function rowSig(r) {
-    return r.state + '\u0001' + r.refs.join(',') + '\u0001' + r.cref.join(',') + '\u0001' + r.phones.join(',') + '\u0001' + r.pnote + '\u0001' +
-      r.carrier + '\u0001' + r.service + '\u0001' + r.status + '\u0001' + r.scan + '\u0001' + r.loc + '\u0001' + r.ts + '\u0001' + r.err + '\u0001' +
-      (r.phonePending ? 'p' : '') + (running ? 'r' : '') + r.key + '\u0001' + r.awb;
-  }
-  function copyHandler(text) { return function () { copyText(text); setProg('Copied ' + text); }; }
-  function buildRow(r) {
-    var bg = r.state === 'found' ? '' : (COLOR[r.state] ? 'background:' + COLOR[r.state] : '');
-    var tr = h('tr', { style: bg });
-    tr.appendChild(h('td', { class: 'ntsd-copy', title: 'Click to copy', onclick: copyHandler(r.awb) }, r.awb));
-    var crCell = h('td');
-    if (r.state === 'pending') crCell.appendChild(document.createTextNode('...'));
-    else if (r.cref.length) {
-      for (var i = 0; i < r.cref.length; i++) {
-        crCell.appendChild(h('div', { class: 'ntsd-copy', title: r.via.length ? 'Client Reference found in creq-leg for the CR number - click to copy' : 'Client reference returned by the report - click to copy', onclick: copyHandler(r.cref[i]) }, r.cref[i]));
-      }
-    } else crCell.appendChild(document.createTextNode('-'));
-    tr.appendChild(crCell);
-    var refCell = h('td');
-    if (r.state === 'pending') refCell.appendChild(document.createTextNode('...'));
-    else if (r.refs.length) {
-      for (var j = 0; j < r.refs.length; j++) {
-        refCell.appendChild(h('div', { class: 'ntsd-copy', title: 'Click to copy', onclick: copyHandler(r.refs[j]) }, r.refs[j],
-          (j === 0 && r.refs.length > 1) ? h('span', { class: 'ntsd-multi', title: 'This AWB has more than one reference_nr' }, 'multiple') : null));
-      }
-    } else {
-      refCell.appendChild(document.createTextNode('-'));
-      var note = r.state === 'notfound' ? (r.err || 'not found') : r.state === 'noref' ? 'rows found but reference_nr is empty' : r.state === 'error' ? r.err : r.state === 'unchecked' ? 'not checked' : '';
-      if (note) refCell.appendChild(h('div', { class: 'ntsd-sub' }, note));
-    }
-    tr.appendChild(refCell);
-    var phCell = h('td', { class: 'ntsd-ph' });
-    if (r.state === 'pending' || r.phonePending) phCell.appendChild(document.createTextNode('...'));
-    else if (r.phones.length) {
-      for (var p = 0; p < r.phones.length; p++) {
-        var info = phoneInfoCached(r.phones[p]), pd = phoneDisplay(r.phones[p]);
-        phCell.appendChild(h('div', null,
-          h('span', {
-            class: 'ntsd-copy', title: 'Click to copy (paste in the sheet as 01064257955)',
-            onclick: (function (v) { return function () { copyText("'" + phoneLocal(v)); setProg('Copied phone number - paste and the sheet shows 01064257955'); }; })(r.phones[p])
-          }, pd),
-          h('div', { class: 'ntsd-pk ntsd-pk-' + info.kind, title: info.title }, info.label)));
-      }
-    } else {
-      phCell.appendChild(document.createTextNode('-'));
-      phCell.title = r.pnote || 'Phone numbers are not saved in the browser - press Track all to load them';
-      if (r.pnote) phCell.appendChild(h('div', { class: 'ntsd-sub' }, r.pnote));
-    }
-    tr.appendChild(phCell);
-    tr.appendChild(h('td', { class: 'ntsd-c-hide' }, r.carrier || '-'));
-    tr.appendChild(h('td', { class: 'ntsd-c-hide' }, r.service || '-'));
-    tr.appendChild(h('td', null, r.status || '-'));
-    tr.appendChild(h('td', null, r.scan || '-', r.loc ? h('div', { class: 'ntsd-sub' }, r.loc) : null));
-    tr.appendChild(h('td', { class: 'ntsd-c-hide' }, r.ts ? h('div', null, fmtLocal(r.ts), h('span', { class: 'ntsd-ago', title: 'Time since the last scan' }, ago(r.ts) + ' ago')) : '-'));
-    tr.appendChild(h('td', null, h('button', { class: 'ntsd-re', title: 'Re-check', disabled: running ? 'disabled' : false, onclick: function () { if (!running) runKeys([r.key]); } }, '\u21bb')));
-    return tr;
-  }
-  function renderRows(shown, total) {
-    var tbody = ui.tbody, frag = document.createDocumentFragment(), i, r, tr, sig;
-    for (i = 0; i < shown.length; i++) {
-      r = shown[i]; sig = rowSig(r); tr = rowEls[r.idx];
-      if (!tr || rowSigs[r.idx] !== sig) { tr = buildRow(r); rowEls[r.idx] = tr; rowSigs[r.idx] = sig; }
-      frag.appendChild(tr); // takes the row out of the table, it goes back in the same order below
-    }
-    while (tbody.firstChild) tbody.removeChild(tbody.firstChild); // rows that are filtered out or belong to an older list
-    tbody.appendChild(frag);
-    if (!shown.length && total) tbody.appendChild(h('tr', { class: 'ntsd-empty' }, h('td', { colspan: '10' }, 'No rows match this filter')));
-  }
   function render() {
     if (!ui) return;
     try {
-      var rows = allRows(), i, r, kd;
-      var counts = {}, shown = [];
-      for (i = 0; i < ORDER.length; i++) counts[ORDER[i]] = 0;
-      var nonEgy = 0, unclearPh = 0;
-      for (i = 0; i < rows.length; i++) {
-        r = rows[i];
-        if (counts[r.state] != null) counts[r.state]++;
-        kd = r.kinds;
-        if (kd.length) { if (kd.indexOf('foreign') >= 0) nonEgy++; if (kd.indexOf('unclear') >= 0) unclearPh++; }
-        if (rowVisible(r)) shown.push(r);
-      }
+      var rows = allRows();
+      var counts = {}; ORDER.forEach(function (s) { counts[s] = 0; });
+      rows.forEach(function (r) { if (counts[r.state] != null) counts[r.state]++; });
+      var shown = rows.filter(rowVisible);
       ui.sum.textContent = rows.length ? (activeFilter ? shown.length + ' of ' + rows.length + ' AWBs \u00b7 ' + filterName() : rows.length + ' AWBs') + (running ? ' \u00b7 running...' : '') : '';
       ui.counts.textContent = '';
       ui.counts.appendChild(chip('Total', null, rows.length, 'background:#eef0f7', 'Show all'));
-      for (i = 0; i < ORDER.length; i++) {
-        var s = ORDER[i];
-        ui.counts.appendChild(chip(LABEL[s], s, counts[s], 'background:' + COLOR[s] + (s === 'multi' ? ';color:#a4160c' : '')));
-      }
+      ORDER.forEach(function (s) { ui.counts.appendChild(chip(LABEL[s], s, counts[s], 'background:' + COLOR[s] + (s === 'multi' ? ';color:#a4160c' : ''))); });
+      var nonEgy = 0, unclearPh = 0;
+      rows.forEach(function (r) { var k = phoneKinds(r); if (k.indexOf('foreign') >= 0) nonEgy++; if (k.indexOf('unclear') >= 0) unclearPh++; });
       ui.counts.appendChild(chip('Not Egyptian phone', 'nonegy', nonEgy, 'background:#ffd0cb;color:#a4160c', 'Customer phone is not an Egyptian number - click to filter'));
       ui.counts.appendChild(chip('Phone unclear', 'phoneunclear', unclearPh, 'background:#fff4bf', 'Phone format could not be classified - click to filter'));
-      renderRows(shown, rows.length);
+      ui.tbody.textContent = '';
+      if (!shown.length && rows.length) ui.tbody.appendChild(h('tr', { class: 'ntsd-empty' }, h('td', { colspan: '10' }, 'No rows match this filter')));
+      var frag = document.createDocumentFragment(); // one DOM insertion for the whole table instead of one per cell
+      shown.forEach(function (r) {
+        var bg = r.state === 'found' ? '' : (COLOR[r.state] ? 'background:' + COLOR[r.state] : '');
+        var tr = h('tr', { style: bg });
+        tr.appendChild(h('td', { class: 'ntsd-copy', title: 'Click to copy', onclick: function () { copyText(r.awb); setProg('Copied ' + r.awb); } }, r.awb));
+        var crCell = h('td');
+        if (r.state === 'pending') crCell.appendChild(document.createTextNode('...'));
+        else if (r.cref.length) r.cref.forEach(function (c) { crCell.appendChild(h('div', { class: 'ntsd-copy', title: r.via.length ? 'Client Reference found in creq-leg for the CR number - click to copy' : 'Client reference returned by the report - click to copy', onclick: function () { copyText(c); setProg('Copied ' + c); } }, c)); });
+        else crCell.appendChild(document.createTextNode('-'));
+        tr.appendChild(crCell);
+        var refCell = h('td');
+        if (r.state === 'pending') refCell.appendChild(document.createTextNode('...'));
+        else if (r.refs.length) {
+          r.refs.forEach(function (ref, i) {
+            refCell.appendChild(h('div', { class: 'ntsd-copy', title: 'Click to copy', onclick: function () { copyText(ref); setProg('Copied ' + ref); } }, ref, (i === 0 && r.refs.length > 1) ? h('span', { class: 'ntsd-multi', title: 'This AWB has more than one reference_nr' }, 'multiple') : null));
+          });
+        } else {
+          refCell.appendChild(document.createTextNode('-'));
+          var note = r.state === 'notfound' ? (r.err || 'not found') : r.state === 'noref' ? 'rows found but reference_nr is empty' : r.state === 'error' ? r.err : r.state === 'unchecked' ? 'not checked' : '';
+          if (note) refCell.appendChild(h('div', { class: 'ntsd-sub' }, note));
+        }
+        tr.appendChild(refCell);
+        var phCell = h('td', { class: 'ntsd-ph' });
+        if (r.state === 'pending') phCell.appendChild(document.createTextNode('...'));
+        else if (r.phones.length) r.phones.forEach(function (pn) {
+          var info = phoneInfo(pn), pd = phoneDisplay(pn);
+          phCell.appendChild(h('div', null, h('span', { class: 'ntsd-copy', title: 'Click to copy (paste in the sheet as 01064257955)', onclick: function () { copyText("'" + phoneLocal(pn)); setProg('Copied phone number - paste and the sheet shows 01064257955'); } }, pd), h('div', { class: 'ntsd-pk ntsd-pk-' + info.kind, title: info.title }, info.label)));
+        });
+        else { phCell.appendChild(document.createTextNode('-')); phCell.title = r.pnote || 'Phone numbers are not saved in the browser - press Track all to load them'; if (r.pnote) phCell.appendChild(h('div', { class: 'ntsd-sub' }, r.pnote)); }
+        tr.appendChild(phCell);
+        tr.appendChild(h('td', { class: 'ntsd-c-hide' }, r.carrier || '-'));
+        tr.appendChild(h('td', { class: 'ntsd-c-hide' }, r.service || '-'));
+        tr.appendChild(h('td', null, r.status || '-'));
+        tr.appendChild(h('td', null, r.scan || '-', r.loc ? h('div', { class: 'ntsd-sub' }, r.loc) : null));
+        tr.appendChild(h('td', { class: 'ntsd-c-hide' }, r.ts ? h('div', null, fmtLocal(r.ts), h('span', { class: 'ntsd-ago', title: 'Time since the last scan' }, ago(r.ts) + ' ago')) : '-'));
+        tr.appendChild(h('td', null, h('button', { class: 'ntsd-re', title: 'Re-check', disabled: running ? 'disabled' : false, onclick: function () { if (!running) runKeys([r.key]); } }, '\u21bb')));
+        frag.appendChild(tr);
+      });
+      ui.tbody.appendChild(frag);
       ui.btnTrack.disabled = running; ui.btnClear.disabled = running;
     } catch (e) { err('render', e); }
   }
@@ -652,322 +676,81 @@
   }
 
   /* ---------------- running the lookups ---------------- */
-  function errResult(awb, msg) {
-    return { awb: awb, at: Date.now(), n: 0, refs: [], cref: [], carrier: '', service: '', status: '', scan: '', loc: '', ts: 0, state: 'error', err: msg };
+  function displayOf(key) {
+    var v = byKey && byKey[key];
+    return v != null ? v : key;
   }
-  function runPool(items, worker, cfg) { // adaptive pool: halves on 429, creeps back up on success
-    cfg = cfg || {};
-    var min = cfg.min || 1, max = cfg.max || 8, limit = cfg.start || 4;
-    var q = items.slice(), inflight = 0, streak = 0, backoff = 0, hits = 0, stopped = false;
-    var res = { rate: false, auth: false, done: 0 };
-    return new Promise(function (resolve) {
-      function pump() {
-        if (stopped || !q.length) { if (inflight === 0) resolve(res); return; }
-        var w = backoff - now();
-        if (w > 0) { setTimeout(pump, w + 5); return; }
-        while (inflight < limit && q.length) launch(q.shift());
-      }
-      function launch(item) {
-        inflight++;
-        Promise.resolve().then(function () { return worker(item); }).then(function (r) {
-          inflight--;
-          if (r && r.rate) {
-            q.unshift(item);
-            if (now() >= backoff) {
-              hits++; streak = 0;
-              limit = Math.max(min, Math.floor(limit / 2));
-              backoff = now() + Math.min(1200 * Math.pow(2, hits - 1), 8000);
-              if (hits >= 6) { res.rate = true; stopped = true; }
-            }
-            pump(); return;
-          }
-          hits = 0; streak++; res.done++;
-          if (streak >= 8 && limit < max) { limit++; streak = 0; }
-          if (r && r.auth) res.auth = true;
-          pump();
-        }, function (e) { inflight--; res.done++; err(e); pump(); });
-      }
-      pump();
-    });
-  }
-
   async function runKeys(keys) {
     if (running) return;
     running = true;
-    var t0 = now(), i, j, k;
-    var uniq = [], qs = {};
-    for (i = 0; i < keys.length; i++) { k = keys[i]; pending[k] = 1; if (!qs[k]) { qs[k] = 1; uniq.push(k); } }
-    var stats = { n: 0, errs: 0, rate: false, auth: false, queries: 0, batches: 0, phones: 0, total: uniq.length };
-    var stop = { run: false };
+    // a duplicated AWB is looked up once, but every pasted line keeps its own row
+    var uniq = [], qseen = {}, keyIdx = {};
+    keys.forEach(function (k) { pending[k] = 1; if (!qseen[k]) { qseen[k] = 1; keyIdx[k] = uniq.length; uniq.push(k); } });
+    ctx = { uniq: uniq, keyIdx: keyIdx, chunks: {}, prefetched: {}, legMemo: {} };
     render();
-    try {
-    /* ---- progress ---- */
-    function progress() {
-      var left = stats.total - stats.n, el = (now() - t0) / 1000, eta = '';
-      if (stats.n > 0 && left > 0) { var s = Math.round(el / stats.n * left); eta = ' \u00b7 ~' + (s >= 90 ? Math.round(s / 60) + 'm' : s + 's') + ' left'; }
-      setProg('Looking up ' + stats.n + '/' + stats.total + ' \u00b7 ' + stats.queries + ' request' + (stats.queries === 1 ? '' : 's') + (stats.phones ? ' \u00b7 ' + stats.phones + ' phone' + (stats.phones === 1 ? '' : 's') : '') + eta);
+    var t0 = now();
+    if (!batch.checked && uniq.length > 1) { // once: does this report answer several refs in one request?
+      try { await probeBatch(uniq); } catch (e) { err('probe', e); }
     }
-    function doneKey(key) { // called once per key, on the step that finishes it
-      delete pending[key]; delete phonePending[key];
-      stats.n++;
-      scheduleRender();
-    }
-
-    /* ---- phones: one creq-leg request per client reference, in parallel with the report batches ---- */
-    var ph = { q: [], inflight: 0, limit: LEG_START, streak: 0, backoff: 0, hits: 0, open: true, stop: false, idle: null, byRef: {} };
-    function applyPhone(job, phones, note) {
-      if (job.ck) delete ph.byRef[job.ck];
-      for (var n = 0; n < job.keys.length; n++) {
-        var key = job.keys[n], r = results[key];
-        if (r) { r.phones = phones || EMPTY; r.pnote = note || ''; }
-        doneKey(key);
+    var q = uniq.slice(), tries = {}, inflight = 0, limit = CONC_START, okStreak = 0, backoffUntil = 0, hits = 0, stop = false; // own copy: ctx.uniq keeps the batch chunks stable
+    var out = { n: 0, errs: 0, rate: false, auth: false };
+    await new Promise(function (resolve) {
+      function pump() {
+        if (stop || !q.length) { if (inflight === 0) resolve(); return; }
+        var wait = backoffUntil - now();
+        if (wait > 0) { setTimeout(pump, wait + 5); return; }
+        while (inflight < limit && q.length) launch(q.shift());
       }
-    }
-    function pumpPhone() {
-      if (ph.stop && ph.q.length) {
-        var job; while ((job = ph.q.shift())) applyPhone(job, EMPTY, 'phone lookup skipped (rate limited) - press Track all again');
-      }
-      if (!ph.q.length) {
-        if (ph.inflight === 0 && !ph.open && ph.idle) { var fin = ph.idle; ph.idle = null; fin(); }
-        return;
-      }
-      if (ph.inflight >= ph.limit) return;
-      var w = ph.backoff - now();
-      if (w > 0) { setTimeout(pumpPhone, w + 5); return; }
-      while (ph.inflight < ph.limit && ph.q.length) launchPhone(ph.q.shift());
-    }
-    function launchPhone(job) {
-      ph.inflight++;
-      phoneJob(job).then(function (r) {
-        ph.inflight--;
-        if (r && r.rate) {
-          ph.q.unshift(job);
-          if (now() >= ph.backoff) {
-            ph.hits++; ph.streak = 0;
-            ph.limit = Math.max(LEG_MIN, Math.floor(ph.limit / 2));
-            ph.backoff = now() + Math.min(1200 * Math.pow(2, ph.hits - 1), 8000);
-            if (ph.hits >= 6) { ph.stop = true; stats.rate = true; }
+      async function launch(k) {
+        inflight++;
+        var awb = displayOf(k);
+        var r = await lookup(awb, k, keyIdx[k]);
+        inflight--;
+        if (r.rate) { // rate limited: the AWB is retried, never dropped; one backoff per wave, give up after 6 waves in a row
+          q.unshift(k);
+          if (now() >= backoffUntil) {
+            hits++; okStreak = 0; limit = Math.max(CONC_MIN, Math.floor(limit / 2));
+            backoffUntil = now() + Math.min(1200 * Math.pow(2, hits - 1), 8000);
+            if (hits >= 6) { stop = true; out.rate = true; }
           }
-          setTimeout(pumpPhone, 20); return;
+          pump(); return;
         }
-        ph.hits = 0; ph.streak++;
-        if (ph.streak >= 8 && ph.limit < LEG_MAX) { ph.limit++; ph.streak = 0; }
-        pumpPhone();
-      }, function (e) { ph.inflight--; err(e); applyPhone(job, EMPTY, 'phone lookup failed'); pumpPhone(); });
-    }
-    async function phoneJob(job) {
-      var ck = String(job.cref).toLowerCase(), c = phoneCache[ck];
-      if (c && Date.now() - c.at < PHONE_CACHE_MS) { applyPhone(job, c.phones, c.note); return {}; }
-      var sr = await creqSearch({ client_ref: job.cref });
-      if (sr.rate) return { rate: true };
-      if (sr.auth) { stats.auth = true; applyPhone(job, EMPTY, 'session expired - refresh the page / log in again'); return { auth: true }; }
-      if (sr.list) {
-        var phones = phonesFrom(sr.list);
-        var note = phones.length ? '' : (sr.list.length ? 'no customer phone in creq-leg' : 'no result in creq-leg');
-        phoneCache[ck] = { phones: phones, note: note, at: Date.now() };
-        if (phones.length) stats.phones++;
-        applyPhone(job, phones, note);
-        return {};
-      }
-      applyPhone(job, EMPTY, 'phone lookup failed: ' + (sr.error || ''));
-      return {};
-    }
-    function addPhone(cref, key) {
-      var ck = String(cref).toLowerCase(), c0 = phoneCache[ck];
-      if (c0 && Date.now() - c0.at < PHONE_CACHE_MS) { applyPhone({ keys: [key], cref: cref }, c0.phones, c0.note); return; }
-      phonePending[key] = 1;
-      var job = ph.byRef[ck];
-      if (job) { if (job.keys.indexOf(key) < 0) job.keys.push(key); return; } // the same client reference is already on its way
-      job = { cref: cref, ck: ck, keys: [key] };
-      ph.byRef[ck] = job;
-      ph.q.push(job);
-      pumpPhone();
-    }
-
-    /* ---- report: one request for a whole batch of AWBs ---- */
-    var rl = { until: 0, hits: 0 };
-    async function call(refs, mode) {
-      var tries = 0, again = 0, res = null;
-      while (tries < 4) {
-        var w = rl.until - now();
-        if (w > 0) await sleep(w + 5);
-        res = await fetchReport(refs, mode);
-        stats.queries++;
-        if (res && res.rate) { // rate limited: back off, then ask again (the batch is never dropped)
-          tries++; rl.hits++;
-          if (rl.hits >= 6) { stats.rate = true; stop.run = true; return res; }
-          rl.until = now() + Math.min(1200 * Math.pow(2, Math.min(rl.hits, 4) - 1), 8000);
-          continue;
-        }
-        rl.hits = 0;
-        if (res && res.error && !/^HTTP 4/.test(res.error) && again < 1) { again++; await sleep(250); continue; } // one retry for a timeout / a 5xx
-        return res;
-      }
-      return res;
-    }
-    function setMode(m) { learn.mode = m; persist(); }
-    function applyReport(item, rows) {
-      for (var n = 0; n < item.keys.length; n++) {
-        var key = item.keys[n], awb = displayOf(key), c;
-        try { c = summarize(rows, awb); } catch (e) { err(e); c = errResult(awb, 'unexpected response'); stats.errs++; }
-        if (item.via && item.via.length) c.via = item.via;
-        if (item.note && !c.err) c.err = item.note;
-        results[key] = c;
-        delete pending[key];
-        if (item.phoneKnown) { // a CR number: creq-leg already answered, the phone came with it
-          c.phones = item.phones || EMPTY;
-          if (!c.phones.length && item.phoneNote) c.pnote = item.phoneNote;
-          doneKey(key);
+        hits = 0;
+        if (r.auth) { stop = true; out.auth = true; }
+        if (r.json) {
+          try { results[k] = summarize(r.json, awb); if (r.via && r.via.length) results[k].via = r.via; if (r.note) results[k].err = r.note; results[k].phones = r.phones || []; if (r.pnote) results[k].pnote = r.pnote; }
+          catch (e) { out.errs++; err(e); results[k] = { awb: awb, state: 'error', err: 'unexpected response', refs: [], at: Date.now() }; }
+        } else if (r.error && !r.auth && (tries[k] = (tries[k] || 0) + 1) < 2) {
+          q.push(k); // one retry for a transient failure (timeout / network)
+          pump(); return;
         } else {
-          addPhone((c.cref && c.cref[0]) || item.refs[0], key);
+          out.errs++;
+          results[k] = { awb: awb, state: 'error', err: r.error || 'failed', refs: [], at: Date.now() };
         }
+        out.n++;
+        delete pending[k];
+        okStreak++; if (okStreak >= CONC_UP && limit < CONC_MAX) { limit++; okStreak = 0; }
+        setProg('Looking up ' + out.n + '/' + keys.length + ': ' + awb);
+        scheduleRender();
+        pump();
       }
-    }
-    function failGroup(g, msg) {
-      for (var n = 0; n < g.length; n++) {
-        for (var m = 0; m < g[n].keys.length; m++) {
-          var key = g[n].keys[m];
-          results[key] = errResult(displayOf(key), msg);
-          stats.errs++;
-          doneKey(key);
-        }
+      pump();
+    });
+    keys.forEach(function (k) {
+      if (pending[k]) {
+        results[k] = { awb: displayOf(k), state: 'error', err: out.auth ? 'session expired - refresh the page / log in again' : 'skipped (rate limited) - press Track all again', refs: [], at: Date.now() };
+        delete pending[k];
       }
-    }
-
-    var mainQ = [], verifyQ = [];
-    async function runGroup(g) {
-      if (stop.run) { failGroup(g, stats.auth ? 'session expired - refresh the page / log in again' : 'skipped (rate limited) - press Track all again'); return; }
-      var refs = [], set = {}, i, j, item, lk;
-      for (i = 0; i < g.length; i++) {
-        var all = g[i].refs.concat(g[i].extra || EMPTY);
-        for (j = 0; j < all.length; j++) { lk = all[j].toLowerCase(); if (!set[lk]) { set[lk] = 1; refs.push(all[j]); } }
-      }
-      if (learn.mode === 'single') { // the report refuses a list: every value on its own request
-        if (g.length > 1) { for (i = 0; i < g.length; i++) verifyQ.push(g[i]); return; }
-        if (refs.length > 1) { refs = [refs[0]]; set = {}; set[refs[0].toLowerCase()] = 1; }
-      }
-      var multi = refs.length > 1;
-      var res = await call(refs, learn.mode === 'multi' ? 'multi' : 'comma');
-      if (!res || res.rate) { failGroup(g, 'rate limited - press Track all again'); return; }
-      if (res.auth) { stats.auth = true; stop.run = true; failGroup(g, 'session expired - refresh the page / log in again'); return; }
-      if (res.error) { failGroup(g, res.error); return; }
-      var sp = splitRows(rowsOf(res.json), set);
-      if (multi && !learn.mode) { // first list request of this browser: does the report accept a list at all?
-        if (!sp.mapped) {
-          var res2 = await call(refs, 'multi');
-          if (res2 && !res2.rate && !res2.auth && !res2.error) {
-            var sp2 = splitRows(rowsOf(res2.json), set);
-            if (sp2.mapped) { setMode('multi'); sp = sp2; }
-          }
-          if (!learn.mode) setMode('single');
-        } else setMode('comma');
-      }
-      stats.batches++;
-      var missing = [];
-      for (i = 0; i < g.length; i++) {
-        item = g[i];
-        var list = item.refs.concat(item.extra || EMPTY), rs = null;
-        for (j = 0; j < list.length; j++) {
-          var rr = sp.byRef[list[j].toLowerCase()];
-          if (rr && rr.length) rs = rs ? rs.concat(rr) : rr;
-        }
-        if (rs && rs.length) applyReport(item, rs); else missing.push(item);
-      }
-      if (missing.length) {
-        if (!multi) { for (i = 0; i < missing.length; i++) applyReport(missing[i], EMPTY); } // one value, no rows: it is really not there
-        else { for (i = 0; i < missing.length; i++) verifyQ.push(missing[i]); }               // a list answer can be capped by the server: confirm one by one
-      }
-      progress();
-      if (stats.batches % SAVE_EVERY_BATCHES === 0) { render(); persist(); }
-      scheduleRender();
-    }
-
-    /* ---- CR numbers need the client reference first (creq-leg), then the same batched report ---- */
-    async function resolveCr(key, crMap) {
-      var awb = displayOf(key);
-      var sr = await creqSearch({ creq_nr: awb });
-      if (sr.rate) return { rate: true };
-      if (sr.auth) { stats.auth = true; results[key] = errResult(awb, 'session expired - refresh the page / log in again'); doneKey(key); return { auth: true }; }
-      if (!sr.list) { stats.errs++; results[key] = errResult(awb, sr.error || 'creq-leg failed'); doneKey(key); return {}; }
-      var refs = clientRefsFrom(sr.list), phones = phonesFrom(sr.list);
-      if (!refs.length) {
-        var r0 = summarize(EMPTY, awb);
-        r0.phones = phones;
-        r0.err = sr.list.length ? 'creq-leg returned no client reference for this CR' : 'no result in creq-leg for this CR';
-        results[key] = r0;
-        doneKey(key);
-        return {};
-      }
-      var it = crMap[refs[0].toLowerCase()];
-      if (!it) {
-        it = crMap[refs[0].toLowerCase()] = {
-          refs: [refs[0]], extra: [], keys: [], phones: phones, via: refs, phoneKnown: true,
-          phoneNote: phones.length ? '' : (sr.list.length ? 'no customer phone in creq-leg' : 'no result in creq-leg')
-        };
-      }
-      if (it.keys.indexOf(key) < 0) it.keys.push(key);
-      for (var n = 1; n < Math.min(refs.length, 3); n++) { if (it.extra.indexOf(refs[n]) < 0) it.extra.push(refs[n]); }
-      return {};
-    }
-
-    var crKeys = [], plainKeys = [];
-    for (i = 0; i < uniq.length; i++) { if (CR_RE.test(displayOf(uniq[i]))) crKeys.push(uniq[i]); else plainKeys.push(uniq[i]); }
-    for (i = 0; i < plainKeys.length; i++) mainQ.push({ refs: [displayOf(plainKeys[i])], keys: [plainKeys[i]] });
-    if (crKeys.length) {
-      setProg('Resolving ' + crKeys.length + ' CR number' + (crKeys.length === 1 ? '' : 's') + '...');
-      var crMap = {};
-      await runPool(crKeys, function (key) { return resolveCr(key, crMap); }, { start: LEG_START, min: LEG_MIN, max: LEG_MAX });
-      for (var ck in crMap) mainQ.push(crMap[ck]);
-    }
-
-    /* ---- the waves: several batches at the same time, the size adapts to how fast they come back ---- */
-    var batchSize = learn.mode === 'single' ? 1 : BATCH_START;
-    while (!stop.run && (mainQ.length || verifyQ.length)) {
-      var conc = learn.mode === 'single' ? SINGLE_CONC : BATCH_CONC;
-      var vlim = mainQ.length ? conc : Math.max(conc, 8); // the one-by-one checks at the end can run wider, they are tiny requests
-      var wave = [], t1 = now();
-      while (wave.length < conc && mainQ.length) {
-        if (learn.mode === 'single') wave.push([mainQ.shift()]);
-        else wave.push(mainQ.splice(0, Math.max(BATCH_MIN, batchSize)));
-      }
-      while (wave.length < vlim && verifyQ.length) wave.push([verifyQ.shift()]);
-      if (!wave.length) break;
-      await Promise.all(wave.map(runGroup));
-      var dt = now() - t1;
-      if (learn.mode !== 'single' && !stop.run) {
-        if (dt < 1200) batchSize = Math.min(BATCH_MAX, batchSize * 2);
-        else if (dt > 3500) batchSize = Math.max(BATCH_MIN, Math.floor(batchSize / 2));
-      }
-    }
-
-    /* ---- let the running phone lookups finish ---- */
-    ph.open = false;
-    await new Promise(function (resolve) { ph.idle = resolve; pumpPhone(); });
-
-    for (i = 0; i < uniq.length; i++) {
-      k = uniq[i];
-      if (pending[k] || phonePending[k]) {
-        results[k] = errResult(displayOf(k), stats.auth ? 'session expired - refresh the page / log in again' : 'skipped (rate limited) - press Track all again');
-        delete pending[k]; delete phonePending[k];
-      }
-    }
+    });
+    running = false;
+    ctx = null;
+    render(); persist();
     var notes = [];
-    if (stats.errs) notes.push(stats.errs + ' errors');
-    if (stats.rate) notes.push('rate limited (429)');
-    if (stats.auth) notes.push('session expired');
-    setProg('Done: ' + uniq.length + ' AWB' + (uniq.length === 1 ? '' : 's') + ' in ' + ((now() - t0) / 1000).toFixed(1) + 's \u00b7 ' +
-      stats.queries + ' report request' + (stats.queries === 1 ? '' : 's') + ' \u00b7 ' + stats.phones + ' phone' + (stats.phones === 1 ? '' : 's') +
-      (notes.length ? ' (' + notes.join('; ') + ')' : ''));
-    } catch (ex) {
-      err('run failed', ex);
-      for (i = 0; i < uniq.length; i++) { delete pending[uniq[i]]; delete phonePending[uniq[i]]; }
-      setProg('Lookup stopped: ' + ((ex && ex.message) || ex) + ' - press Track all again');
-    } finally {
-      running = false;
-      render(); persist();
-    }
+    if (out.errs) notes.push(out.errs + ' errors');
+    if (out.rate) notes.push('rate limited (429)');
+    if (out.auth) notes.push('session expired');
+    setProg('Done: ' + keys.length + ' AWBs in ' + ((now() - t0) / 1000).toFixed(1) + 's' + (notes.length ? ' (' + notes.join('; ') + ')' : ''));
   }
-
   function trackAll() {
     try {
       if (running) return;
@@ -976,7 +759,8 @@
       if (!list.length) { setProg('Paste at least one AWB first'); return; }
       var skipped = 0;
       if (list.length > MAX_AWBS) { skipped = list.length - MAX_AWBS; list = list.slice(0, MAX_AWBS); }
-      setList(list); activeFilter = null;
+      currentList = list; activeFilter = null;
+      rebuildIndex();
       persist();
       if (skipped) setProg('Only the first ' + MAX_AWBS + ' AWBs are checked (' + skipped + ' skipped)');
       runKeys(list.map(function (x) { return x.key; }));
@@ -984,10 +768,9 @@
   }
   function clearAll() {
     if (running) return;
-    results = {}; currentList = []; displayMap = {}; taValue = ''; activeFilter = null; phoneCache = {};
-    rowEls = {}; rowSigs = {}; kindCache = {}; kindN = 0;
+    results = {}; currentList = []; taValue = ''; activeFilter = null; byKey = Object.create(null); phoneCache = Object.create(null);
     if (ui) ui.ta.value = '';
-    try { localStorage.removeItem(LS_KEY); localStorage.removeItem(LS_KEY_V1); } catch (e) {}
+    try { localStorage.removeItem(LS_KEY); } catch (e) {}
     setProg('Cleared'); render();
   }
 
