@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         noon TPL Status Detail - bulk AWB to reference_nr
 // @namespace    hussein.noon.tools
-// @version      1.5.2
+// @version      1.5.3
 // @description  Paste many AWBs (or CR numbers) on the tpl_status_detail report and get the 3PL reference_nr of each one (plus client reference, customer phone with an Egyptian / not Egyptian check, carrier, status and last scan) in one table.
 // @author       husseinmahgoub5-netizen
 // @homepageURL  https://github.com/husseinmahgoub5-netizen/noon-tpl-status-detail
@@ -456,9 +456,9 @@
   function readOpen() { try { return localStorage.getItem(OPEN_KEY) === '1'; } catch (e) { return false; } }
 
   /* ---------------- rows ---------------- */
-  var LABEL = { found: 'Found', multi: 'Multiple refs', noref: 'No reference', notfound: 'Not found', error: 'Error' };
+  var LABEL = { found: 'Found', multi: 'Duplicated refs', noref: 'No reference', notfound: 'Not found', error: 'Error' };
   var COLOR = { found: '#d6f5d6', multi: '#ffd0cb', noref: '#fff4bf', notfound: '#eceef2', error: '#ffdbe5' };
-  var ORDER = ['found', 'multi', 'noref', 'notfound', 'error'];
+  var ORDER = ['found', 'multi', 'noref', 'notfound']; // no Error chip: a failed lookup is shown on its own row only
 
   function allRows() {
     var dupCounts = Object.create(null); // how many times each AWB appears in the pasted list
