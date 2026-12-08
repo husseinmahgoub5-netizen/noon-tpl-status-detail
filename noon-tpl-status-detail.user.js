@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         noon TPL Status Detail - bulk AWB to reference_nr
 // @namespace    hussein.noon.tools
-// @version      1.5.0
+// @version      1.5.2
 // @description  Paste many AWBs (or CR numbers) on the tpl_status_detail report and get the 3PL reference_nr of each one (plus client reference, customer phone with an Egyptian / not Egyptian check, carrier, status and last scan) in one table.
 // @author       husseinmahgoub5-netizen
 // @homepageURL  https://github.com/husseinmahgoub5-netizen/noon-tpl-status-detail
@@ -31,6 +31,7 @@
   var REQ_TIMEOUT_MS = 15000;
   var BATCH_SIZE = 20;      // refs asked in one report request (only when the report proved it accepts a list)
   var HUB_TTL_MS = 2000;    // how long the facility read from the page header is reused
+  var NOT_FOUND_RE = /unable to find|not found|no shipment found|does not exist/i; // the report answers 400 with this text when the shipment is not in the 3PL system
 
   function log() { try { console.log.apply(console, [TAG].concat([].slice.call(arguments))); } catch (e) {} }
   function err() { try { console.error.apply(console, [TAG].concat([].slice.call(arguments))); } catch (e) {} }
@@ -137,6 +138,14 @@
     if (fac) headers['x-facility'] = fac;
     return headers;
   }
+  // A shipment that is not in the 3PL system comes back as a 400 whose body says "Unable to find 3PL shipment - noon_reference: ...".
+  // That is a normal "not found", not a failure: the row is shown as Not found instead of Error. Any other 400 stays an error.
+  async function notFoundBody(res) {
+    try {
+      var txt = await res.text();
+      return NOT_FOUND_RE.test(txt) ? { json: { rows: [] }, notFound: true, note: '3PL shipment not found' } : null;
+    } catch (e) { return null; }
+  }
   async function fetchOne(awb) {
     if (typeof origFetch !== 'function') return { error: 'fetch unavailable' };
     var ctl = typeof AbortController === 'function' ? new AbortController() : null;
@@ -145,7 +154,7 @@
       var res = await origFetch.call(window, API + '?noon_reference=' + encodeURIComponent(awb), { method: 'GET', headers: reportHeaders(), credentials: 'same-origin', priority: 'high', signal: ctl ? ctl.signal : undefined });
       if (res.status === 429) return { rate: true };
       if (res.status === 401 || res.status === 403) return { auth: true, error: 'HTTP ' + res.status };
-      if (!res.ok) return { error: 'HTTP ' + res.status };
+      if (!res.ok) return (res.status === 400 ? await notFoundBody(res) : null) || { error: 'HTTP ' + res.status };
       return { json: await res.json() };
     } catch (e) { return { error: e && e.name === 'AbortError' ? 'timeout' : String((e && e.message) || e) }; }
     finally { clearTimeout(to); }
@@ -166,7 +175,7 @@
       var res = await origFetch.call(window, reportUrl(refs, style), { method: 'GET', headers: reportHeaders(), credentials: 'same-origin', priority: 'high', signal: ctl ? ctl.signal : undefined });
       if (res.status === 429) return { rate: true };
       if (res.status === 401 || res.status === 403) return { auth: true, error: 'HTTP ' + res.status };
-      if (!res.ok) return { error: 'HTTP ' + res.status };
+      if (!res.ok) return { error: 'HTTP ' + res.status }; // a list that mixes found and missing refs can be refused as a whole: the refs are then asked one by one
       return { json: await res.json() };
     } catch (e) { return { error: e && e.name === 'AbortError' ? 'timeout' : String((e && e.message) || e) }; }
     finally { clearTimeout(to); }
@@ -406,7 +415,7 @@
     r.scan = str(latest.scanType || latest.carrier_status);
     r.loc = str(latest.scanNetworkName);
     r.ts = latestTs > 0 ? latestTs : 0;
-    r.state = r.refs.length > 1 ? 'multi' : (r.refs.length === 1 ? 'found' : 'noref');
+    r.state = r.refs.length ? 'found' : 'noref'; // several reference_nr for one AWB is still "found" (the row marks them with the red multiple badge)
     return r;
   }
 
@@ -433,7 +442,15 @@
       var raw = localStorage.getItem(LS_KEY);
       if (!raw) return;
       var o = JSON.parse(raw);
-      if (o && o.v === 1) { taValue = o.text || ''; results = o.results || {}; currentList = parseAwbs(taValue); rebuildIndex(); }
+      if (o && o.v === 1) {
+        taValue = o.text || ''; results = o.results || {}; currentList = parseAwbs(taValue); rebuildIndex();
+        // a saved "HTTP 400" is the report's "Unable to find 3PL shipment": it is a Not found row, not an Error
+        Object.keys(results).forEach(function (k) {
+          var e = results[k];
+          if (e && e.state === 'error' && /^HTTP 400$/.test(str(e.err))) { e.state = 'notfound'; e.err = '3PL shipment not found'; }
+          if (e && e.state === 'multi') e.state = 'found'; // older saves used "multi" for several reference_nr
+        });
+      }
     } catch (e) { err('restore failed', e); }
   }
   function readOpen() { try { return localStorage.getItem(OPEN_KEY) === '1'; } catch (e) { return false; } }
@@ -444,9 +461,11 @@
   var ORDER = ['found', 'multi', 'noref', 'notfound', 'error'];
 
   function allRows() {
+    var dupCounts = Object.create(null); // how many times each AWB appears in the pasted list
+    for (var di = 0; di < currentList.length; di++) { var dk = currentList[di].key; dupCounts[dk] = (dupCounts[dk] || 0) + 1; }
     return currentList.map(function (it) {
       var r = results[it.key];
-      var row = { key: it.key, awb: it.awb, state: 'unchecked', refs: [], via: [], cref: [], phones: [], pnote: '', carrier: '', service: '', status: '', scan: '', loc: '', ts: 0, n: 0, err: '' };
+      var row = { key: it.key, awb: it.awb, state: 'unchecked', dup: dupCounts[it.key] > 1, refs: [], via: [], cref: [], phones: [], pnote: '', carrier: '', service: '', status: '', scan: '', loc: '', ts: 0, n: 0, err: '' };
       if (pending[it.key]) { row.state = 'pending'; return row; }
       if (!r) return row;
       row.state = r.state || 'error'; row.refs = r.refs || []; row.via = r.via || []; row.cref = (r.via && r.via.length) ? r.via : (r.cref || []); row.phones = r.phones || []; row.pnote = r.pnote || ''; row.carrier = r.carrier || ''; row.service = r.service || '';
@@ -456,6 +475,7 @@
   }
   function rowVisible(r) {
     if (!activeFilter) return true;
+    if (activeFilter === 'multi') return r.dup;                 // Multiple refs = the AWB was pasted more than once
     if (activeFilter === 'nonegy') return phoneKinds(r).indexOf('foreign') >= 0;
     if (activeFilter === 'phoneunclear') return phoneKinds(r).indexOf('unclear') >= 0;
     return r.state === activeFilter;
@@ -568,7 +588,12 @@
       ui.sum.textContent = rows.length ? (activeFilter ? shown.length + ' of ' + rows.length + ' AWBs \u00b7 ' + filterName() : rows.length + ' AWBs') + (running ? ' \u00b7 running...' : '') : '';
       ui.counts.textContent = '';
       ui.counts.appendChild(chip('Total', null, rows.length, 'background:#eef0f7', 'Show all'));
-      ORDER.forEach(function (s) { ui.counts.appendChild(chip(LABEL[s], s, counts[s], 'background:' + COLOR[s] + (s === 'multi' ? ';color:#a4160c' : ''))); });
+      var dups = 0;
+      rows.forEach(function (r) { if (r.dup) dups++; });
+      ORDER.forEach(function (s) {
+        if (s === 'multi') ui.counts.appendChild(chip(LABEL.multi, 'multi', dups, 'background:' + COLOR.multi + ';color:#a4160c', 'AWB pasted more than once in the list - click to filter'));
+        else ui.counts.appendChild(chip(LABEL[s], s, counts[s], 'background:' + COLOR[s]));
+      });
       var nonEgy = 0, unclearPh = 0;
       rows.forEach(function (r) { var k = phoneKinds(r); if (k.indexOf('foreign') >= 0) nonEgy++; if (k.indexOf('unclear') >= 0) unclearPh++; });
       ui.counts.appendChild(chip('Not Egyptian phone', 'nonegy', nonEgy, 'background:#ffd0cb;color:#a4160c', 'Customer phone is not an Egyptian number - click to filter'));
@@ -621,7 +646,7 @@
   function tableRows() { // one array of cells per row, same content as the copied table (the phone column uses the sheet shape 01064257955)
     var rows = [['AWB', 'Client Reference', 'Reference nr', 'Phone number', 'Phone check', 'Carrier', 'Service type', 'Status', 'Last scan', 'Location', 'Last scan time', 'Ago', 'Rows', 'Result']];
     allRows().filter(rowVisible).forEach(function (r) {
-      rows.push([r.awb, r.cref.join(' | '), refsText(r, ' | '), r.phones.map(function (pn) { return phoneLocal(pn); }).join(' | '), r.phones.map(function (pn) { return phoneInfo(pn).label; }).join(' | '), r.carrier, r.service, r.status, r.scan, r.loc, r.ts ? fmtLocal(r.ts) : '', r.ts ? ago(r.ts) : '', r.n || '', LABEL[r.state] || r.state]
+      rows.push([r.awb, r.cref.join(' | '), refsText(r, ' | '), r.phones.map(function (pn) { return phoneLocal(pn); }).join(' | '), r.phones.map(function (pn) { return phoneInfo(pn).label; }).join(' | '), r.carrier, r.service, r.status, r.scan, r.loc, r.ts ? fmtLocal(r.ts) : '', r.ts ? ago(r.ts) : '', r.n || '', (LABEL[r.state] || r.state) + (r.dup ? ' (added twice)' : '')]
         .map(function (x) { return String(x == null ? '' : x).replace(/[\t\r\n]+/g, ' '); }));
     });
     return rows;
@@ -633,10 +658,6 @@
     }).join('\n');
   }
 
-
-  function refsColumn() { // one line per AWB, in the order pasted (always every AWB, ignores the filter) - paste next to the AWB list
-    return allRows().map(function (r) { return refsText(r, ' | '); }).join('\n');
-  }
 
   function applyOpen(o) {
     if (!card || !ui) return;
@@ -656,7 +677,6 @@
     ta.addEventListener('input', function () { taValue = ta.value; persist(); });
     var btnTrack = h('button', { class: 'ntsd-b ntsd-p', type: 'button', onclick: trackAll }, 'Track all');
     var btnCopy = h('button', { class: 'ntsd-b', type: 'button', title: 'Paste in Excel or Google Sheets with Ctrl+V: the phone stays 01064257955 as text (the sheet hides the leading apostrophe of the phone cells)', onclick: function () { copyText(toTSV()); setProg('Table copied - the phone is pasted as 01064257955' + (activeFilter ? ' - filtered: ' + filterName() : '')); } }, 'Copy table');
-    var btnRefs = h('button', { class: 'ntsd-b', type: 'button', title: 'Copies only the reference_nr column, one line per AWB in the order you pasted them', onclick: function () { copyText(refsColumn()); setProg('reference_nr column copied (' + currentList.length + ' lines, same order as the AWB list)'); } }, 'Copy reference_nr');
     var btnClear = h('button', { class: 'ntsd-b', type: 'button', onclick: clearAll }, 'Clear');
     var prog = h('div', { class: 'ntsd-prog' });
     var counts = h('div', { class: 'ntsd-counts' });
@@ -669,7 +689,7 @@
     var head = h('div', { class: 'ntsd-head', role: 'button', tabindex: '0', title: 'Show / hide the tracker', onclick: toggleOpen,
       onkeydown: function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggleOpen(); } } },
       chev, h('span', { class: 'ntsd-title' }, 'TPL bulk tracker (AWB \u2192 reference_nr)'), sum);
-    var body = h('div', { class: 'ntsd-body' }, ta, h('div', { class: 'ntsd-btns' }, btnTrack, btnCopy, btnRefs, btnClear), prog, counts, h('div', { class: 'ntsd-wrap' }, table));
+    var body = h('div', { class: 'ntsd-body' }, ta, h('div', { class: 'ntsd-btns' }, btnTrack, btnCopy, btnClear), prog, counts, h('div', { class: 'ntsd-wrap' }, table));
     var el = h('div', { id: CARD_ID }, head, body);
     ui = { head: head, chev: chev, sum: sum, ta: ta, btnTrack: btnTrack, btnCopy: btnCopy, btnClear: btnClear, prog: prog, counts: counts, tbody: tbody };
     return el;
